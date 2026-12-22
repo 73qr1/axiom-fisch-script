@@ -1,15 +1,15 @@
 --[[
-    AXIOM — Fisch Auto-Catch (Perfect) — rebuilt
+    AXIOM — Fisch Auto-Catch (Perfect)
     Menu: DEL  |  Theme: purple/blue Christmas (garland lights + snowfall)
-
-    Designed for executor environments with VirtualInputManager (standard).
-    No Drawing API needed.
+    HUD: slim live overlay appears when Auto Catch is ON
+         (status pill, rod/events/weather, fish caught, catch confidence, board)
 
     HOW TO USE
       1. Paste into executor and execute.
-      2. Press DEL — Axiom opens.
-      3. Toggle "Auto Catch". Cast your rod; when the minigame bar appears,
-         Axiom clicks the instant the marker crosses the green perfect zone.
+      2. Press DEL — Axiom menu opens.
+      3. Toggle "Auto Catch". The HUD overlay appears.
+      4. Cast your rod; when the minigame bar shows, Axiom clicks the instant
+         the marker crosses the green perfect zone and the HUD ticks Landed.
 
     CONFIG TUNING
       - Perfect Window (tolerance) adjusted in-menu or via CONFIG.ZoneHalfWidth.
@@ -495,6 +495,641 @@ create("TextLabel", {
 }, menu)
 
 ------------------------------------------------------------------------
+-- live HUD overlay (shown when Auto Catch is ON)
+------------------------------------------------------------------------
+
+local HUD_W = 360
+
+local hudRoot = create("ScreenGui", {
+    Name = "AxiomHud",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    DisplayOrder = 1001,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    Enabled = false,
+}, guiParent)
+
+local hud = create("Frame", {
+    Name = "Hud",
+    Size = UDim2.fromOffset(HUD_W, 300),
+    Position = UDim2.new(0, 24, 0, 80),
+    BackgroundColor3 = Color3.fromRGB(18, 16, 40),
+    BackgroundTransparency = 0.08,
+    BorderSizePixel = 0,
+}, hudRoot)
+corner(hud, 18)
+stroke(hud, THEME.Purple, 1.4, 0.3)
+gradient(hud, { Color3.fromRGB(34, 42, 92), Color3.fromRGB(18, 15, 42) }, 90)
+
+-- header
+local hudHeader = create("Frame", {
+    Size = UDim2.new(1, 0, 0, 50),
+    BackgroundTransparency = 1,
+}, hud)
+
+local hudDrag = create("TextButton", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    Text = "",
+    AutoButtonColor = false,
+}, hudHeader)
+
+local hudLogo = create("Frame", {
+    Position = UDim2.fromOffset(14, 10),
+    Size = UDim2.fromOffset(30, 30),
+    BorderSizePixel = 0,
+}, hudHeader)
+corner(hudLogo, 10)
+
+local function makeLogoGlyph(parent)
+    gradient(parent, { THEME.Purple, THEME.Blue }, 45)
+    create("TextLabel", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBlack,
+        Text = "≈",
+        TextSize = 18,
+        TextColor3 = Color3.new(1, 1, 1),
+    }, parent)
+end
+makeLogoGlyph(hudLogo)
+
+local hudTitle = create("TextLabel", {
+    Position = UDim2.fromOffset(52, 8),
+    Size = UDim2.fromOffset(110, 26),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBlack,
+    Text = "AXIOM",
+    TextSize = 19,
+    TextColor3 = THEME.Purple,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Center,
+}, hudHeader)
+gradient(hudTitle, { THEME.Purple, THEME.Blue, THEME.Violet }, 0)
+
+local hudVersion = create("Frame", {
+    Position = UDim2.fromOffset(118, 15),
+    Size = UDim2.fromOffset(52, 18),
+    BackgroundColor3 = Color3.fromRGB(34, 30, 64),
+    BorderSizePixel = 0,
+}, hudHeader)
+corner(hudVersion, 9)
+stroke(hudVersion, THEME.Purple, 1, 0.55)
+create("TextLabel", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "v1.0.0",
+    TextSize = 9,
+    TextColor3 = THEME.Text,
+}, hudVersion)
+
+local hudPhasePill = create("Frame", {
+    Position = UDim2.new(1, -140, 0, 12),
+    Size = UDim2.fromOffset(126, 26),
+    BackgroundColor3 = Color3.fromRGB(30, 28, 60),
+    BorderSizePixel = 0,
+}, hudHeader)
+corner(hudPhasePill, 13)
+stroke(hudPhasePill, THEME.PanelEdge, 1, 0.5)
+
+local hudPhaseDot = create("Frame", {
+    Position = UDim2.fromOffset(10, 9),
+    Size = UDim2.fromOffset(8, 8),
+    BackgroundColor3 = THEME.Gold,
+    BorderSizePixel = 0,
+}, hudPhasePill)
+corner(hudPhaseDot, 4)
+
+local hudPhaseText = create("TextLabel", {
+    Position = UDim2.fromOffset(26, 4),
+    Size = UDim2.fromOffset(92, 18),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "Waiting",
+    TextSize = 10,
+    TextColor3 = THEME.Text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, hudPhasePill)
+
+-- info card: rod / events / weather
+local infoCard = create("Frame", {
+    Position = UDim2.fromOffset(12, 56),
+    Size = UDim2.new(1, -24, 0, 118),
+    BackgroundColor3 = Color3.fromRGB(30, 28, 62),
+    BackgroundTransparency = 0.25,
+    BorderSizePixel = 0,
+}, hud)
+corner(infoCard, 14)
+stroke(infoCard, THEME.PanelEdge, 1, 0.55)
+
+local function infoLabel(text, y)
+    return create("TextLabel", {
+        Position = UDim2.fromOffset(14, y),
+        Size = UDim2.fromOffset(46, 16),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        Text = text,
+        TextSize = 10,
+        TextColor3 = THEME.Muted,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, infoCard)
+end
+
+infoLabel("Rod", 10)
+local hudRod = create("TextLabel", {
+    Position = UDim2.fromOffset(62, 8),
+    Size = UDim2.fromOffset(160, 18),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "—",
+    TextSize = 13,
+    TextColor3 = THEME.Text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, infoCard)
+
+infoLabel("Events", 42)
+local hudEvent1 = create("TextLabel", {
+    Position = UDim2.fromOffset(62, 36),
+    Size = UDim2.fromOffset(170, 16),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "—",
+    TextSize = 12,
+    TextColor3 = THEME.Green,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, infoCard)
+
+local hudEvent2 = create("TextLabel", {
+    Position = UDim2.fromOffset(62, 54),
+    Size = UDim2.fromOffset(170, 16),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "",
+    TextSize = 12,
+    TextColor3 = THEME.Gold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, infoCard)
+
+infoLabel("Weather", 90)
+local hudWeather = create("TextLabel", {
+    Position = UDim2.fromOffset(62, 88),
+    Size = UDim2.fromOffset(180, 18),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "—",
+    TextSize = 12,
+    TextColor3 = THEME.Text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, infoCard)
+
+-- little night illustration on the right of the info card
+local ill = create("Frame", {
+    Position = UDim2.new(1, -108, 0, 8),
+    Size = UDim2.fromOffset(94, 102),
+    BackgroundColor3 = Color3.fromRGB(24, 30, 76),
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
+}, infoCard)
+corner(ill, 12)
+gradient(ill, { Color3.fromRGB(40, 54, 118), Color3.fromRGB(14, 16, 44) }, 90)
+
+local moonGlow = create("Frame", {
+    Position = UDim2.fromOffset(56, 4),
+    Size = UDim2.fromOffset(34, 34),
+    BackgroundColor3 = Color3.fromRGB(220, 226, 255),
+    BackgroundTransparency = 0.82,
+    BorderSizePixel = 0,
+}, ill)
+corner(moonGlow, 17)
+
+local moon = create("Frame", {
+    Position = UDim2.fromOffset(63, 11),
+    Size = UDim2.fromOffset(20, 20),
+    BackgroundColor3 = Color3.fromRGB(246, 244, 255),
+    BackgroundTransparency = 0.05,
+    BorderSizePixel = 0,
+}, ill)
+corner(moon, 10)
+
+local mountA = create("Frame", {
+    Position = UDim2.fromOffset(-8, 58),
+    Size = UDim2.fromOffset(74, 74),
+    BackgroundColor3 = Color3.fromRGB(26, 30, 72),
+    BorderSizePixel = 0,
+    Rotation = 45,
+}, ill)
+corner(mountA, 6)
+
+local mountB = create("Frame", {
+    Position = UDim2.fromOffset(48, 70),
+    Size = UDim2.fromOffset(52, 52),
+    BackgroundColor3 = Color3.fromRGB(32, 36, 84),
+    BorderSizePixel = 0,
+    Rotation = 45,
+}, ill)
+corner(mountB, 6)
+
+local illWater = create("Frame", {
+    Position = UDim2.new(0, 0, 1, -22),
+    Size = UDim2.new(1, 0, 0, 22),
+    BackgroundColor3 = Color3.fromRGB(16, 20, 52),
+    BackgroundTransparency = 0.25,
+    BorderSizePixel = 0,
+}, ill)
+
+-- status strip
+local strip = create("Frame", {
+    Position = UDim2.fromOffset(12, 180),
+    Size = UDim2.new(1, -24, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(30, 28, 62),
+    BackgroundTransparency = 0.25,
+    BorderSizePixel = 0,
+}, hud)
+corner(strip, 12)
+stroke(strip, THEME.PanelEdge, 1, 0.55)
+
+create("TextLabel", {
+    Position = UDim2.fromOffset(10, 5),
+    Size = UDim2.fromOffset(28, 24),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBlack,
+    Text = "≋",
+    TextSize = 16,
+    TextColor3 = THEME.Blue,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, strip)
+
+local hudStripText = create("TextLabel", {
+    Position = UDim2.fromOffset(42, 6),
+    Size = UDim2.fromOffset(230, 22),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "Waiting for a bite…",
+    TextSize = 12,
+    TextColor3 = THEME.Text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, strip)
+
+local hudCheck = create("Frame", {
+    Position = UDim2.new(1, -32, 0, 7),
+    Size = UDim2.fromOffset(20, 20),
+    BackgroundColor3 = THEME.Green,
+    BorderSizePixel = 0,
+    Visible = false,
+}, strip)
+corner(hudCheck, 10)
+create("TextLabel", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBlack,
+    Text = "✓",
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(10, 30, 16),
+}, hudCheck)
+
+-- fish caught card
+local caughtCard = create("Frame", {
+    Position = UDim2.fromOffset(12, 220),
+    Size = UDim2.fromOffset(132, 68),
+    BackgroundColor3 = Color3.fromRGB(30, 28, 62),
+    BackgroundTransparency = 0.25,
+    BorderSizePixel = 0,
+}, hud)
+corner(caughtCard, 14)
+stroke(caughtCard, THEME.PanelEdge, 1, 0.55)
+
+create("TextLabel", {
+    Position = UDim2.fromOffset(12, 8),
+    Size = UDim2.fromOffset(110, 14),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "Fish caught",
+    TextSize = 10,
+    TextColor3 = THEME.Muted,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, caughtCard)
+
+local hudCaught = create("TextLabel", {
+    Position = UDim2.fromOffset(12, 22),
+    Size = UDim2.fromOffset(110, 36),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBlack,
+    Text = "0",
+    TextSize = 26,
+    TextColor3 = THEME.Text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, caughtCard)
+
+-- catch confidence card
+local confCard = create("Frame", {
+    Position = UDim2.fromOffset(156, 220),
+    Size = UDim2.fromOffset(HUD_W - 168, 68),
+    BackgroundColor3 = Color3.fromRGB(30, 28, 62),
+    BackgroundTransparency = 0.25,
+    BorderSizePixel = 0,
+}, hud)
+corner(confCard, 14)
+stroke(confCard, THEME.PanelEdge, 1, 0.55)
+
+create("TextLabel", {
+    Position = UDim2.fromOffset(12, 8),
+    Size = UDim2.fromOffset(150, 14),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "Catch confidence",
+    TextSize = 10,
+    TextColor3 = THEME.Muted,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, confCard)
+
+local hudConf = create("TextLabel", {
+    Position = UDim2.fromOffset(12, 22),
+    Size = UDim2.fromOffset(84, 36),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBlack,
+    Text = "—",
+    TextSize = 24,
+    TextColor3 = THEME.Text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, confCard)
+
+local confTrack = create("Frame", {
+    Position = UDim2.new(1, -88, 0, 44),
+    Size = UDim2.fromOffset(76, 6),
+    BackgroundColor3 = Color3.fromRGB(48, 44, 94),
+    BorderSizePixel = 0,
+}, confCard)
+corner(confTrack, 3)
+
+local hudConfFill = create("Frame", {
+    Size = UDim2.fromScale(0, 1),
+    BackgroundColor3 = Color3.fromRGB(240, 240, 255),
+    BorderSizePixel = 0,
+}, confTrack)
+corner(hudConfFill, 3)
+
+-- server board
+local board = create("Frame", {
+    Position = UDim2.fromOffset(12, 296),
+    Size = UDim2.new(1, -24, 0, 0),
+    BackgroundTransparency = 1,
+}, hud)
+
+local boardRows = {}
+for i = 1, 4 do
+    local row = create("Frame", {
+        Position = UDim2.fromOffset(0, (i - 1) * 26),
+        Size = UDim2.new(1, 0, 0, 24),
+        BackgroundTransparency = 1,
+        Visible = false,
+    }, board)
+    local nameLbl = create("TextLabel", {
+        Position = UDim2.fromOffset(4, 2),
+        Size = UDim2.fromOffset(120, 20),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        Text = "",
+        TextSize = 12,
+        TextColor3 = THEME.Text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local c1 = create("TextLabel", {
+        Position = UDim2.new(1, -152, 0, 2),
+        Size = UDim2.fromOffset(60, 20),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBlack,
+        Text = "",
+        TextSize = 12,
+        TextColor3 = THEME.Text,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, row)
+    local c2 = create("TextLabel", {
+        Position = UDim2.new(1, -90, 0, 2),
+        Size = UDim2.fromOffset(54, 20),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBlack,
+        Text = "",
+        TextSize = 12,
+        TextColor3 = THEME.Text,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, row)
+    local c3 = create("TextLabel", {
+        Position = UDim2.new(1, -34, 0, 2),
+        Size = UDim2.fromOffset(32, 20),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBlack,
+        Text = "",
+        TextSize = 12,
+        TextColor3 = THEME.Muted,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, row)
+    boardRows[i] = { row = row, name = nameLbl, c1 = c1, c2 = c2, c3 = c3 }
+end
+
+-- hud live-state runtime
+local hudRuntime = {
+    lastMeta = 0,
+    phase = "",
+    conf = -2,
+    landedUntil = 0,
+}
+
+local function setHudPhase(phase)
+    if hudRuntime.phase == phase then
+        return
+    end
+    hudRuntime.phase = phase
+    if phase == "LANDED" then
+        hudPhaseText.Text = "Landed"
+        hudPhaseDot.BackgroundColor3 = THEME.Green
+        hudStripText.Text = "Fish caught successfully!"
+        hudCheck.Visible = true
+    elseif phase == "REELING" then
+        hudPhaseText.Text = "Reeling"
+        hudPhaseDot.BackgroundColor3 = THEME.Blue
+        hudStripText.Text = "Fish hooked"
+        hudCheck.Visible = false
+    else
+        hudPhaseText.Text = "Waiting"
+        hudPhaseDot.BackgroundColor3 = THEME.Gold
+        hudStripText.Text = "Waiting for a bite…"
+        hudCheck.Visible = false
+    end
+end
+
+local function setHudConfidence(pct)
+    if hudRuntime.conf == pct then
+        return
+    end
+    hudRuntime.conf = pct
+    if pct < 0 then
+        hudConf.Text = "—"
+        hudConfFill.Size = UDim2.fromScale(0, 1)
+    else
+        hudConf.Text = tostring(pct) .. "%"
+        hudConfFill.Size = UDim2.fromScale(pct / 100, 1)
+    end
+end
+
+-- metadata: rod / events / weather / board
+local WEATHER_WORDS = {
+    "Rain", "Clear", "Fog", "Windy", "Storm", "Snow", "Thunder",
+    "Night", "Day", "Dawn", "Dusk",
+    "Autumn", "Summer", "Winter", "Spring",
+}
+
+local EVENT_WORDS = {
+    "Aurora Borealis", "Shiny Surge", "Blessed", "Holly Jolly",
+    "Long Pike", "Meteor", "Truffle", "Aurora", "Shiny",
+}
+
+local NAME_COLORS = { THEME.Purple, THEME.Blue, THEME.Green, THEME.Gold }
+
+local function isOwnUi(d)
+    return d == root or d == hudRoot or d == snowRoot
+        or d:IsDescendantOf(root)
+        or d:IsDescendantOf(hudRoot)
+        or d:IsDescendantOf(snowRoot)
+end
+
+local function currentRodName()
+    local char = localPlayer.Character
+    if char then
+        for _, c in ipairs(char:GetChildren()) do
+            if c:IsA("Tool") then
+                return c.Name
+            end
+        end
+    end
+    local bp = localPlayer:FindFirstChildOfClass("Backpack")
+    if bp then
+        for _, c in ipairs(bp:GetChildren()) do
+            if c:IsA("Tool") then
+                return c.Name
+            end
+        end
+    end
+    return "—"
+end
+
+local function scanEnvironmentTexts()
+    local foundWeather, foundEvents = {}, {}
+    local pg = localPlayer:FindFirstChild("PlayerGui")
+    if not pg then
+        return {}, {}
+    end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+            if not isOwnUi(d) then
+                local t = d.Text
+                if type(t) == "string" and #t > 0 and #t <= 24 then
+                    local tl = string.lower(t)
+                    for _, w in ipairs(WEATHER_WORDS) do
+                        if not foundWeather[w] and string.lower(w) == tl then
+                            foundWeather[w] = true
+                        end
+                    end
+                    for _, e in ipairs(EVENT_WORDS) do
+                        if not foundEvents[e] and string.lower(e) == tl then
+                            foundEvents[e] = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local wlist, elist = {}, {}
+    for _, w in ipairs(WEATHER_WORDS) do
+        if foundWeather[w] then
+            wlist[#wlist + 1] = w
+        end
+    end
+    for _, e in ipairs(EVENT_WORDS) do
+        if foundEvents[e] then
+            elist[#elist + 1] = e
+        end
+    end
+    return wlist, elist
+end
+
+local function fmtNum(n)
+    if n >= 1e6 then
+        return string.format("%.1fM", n / 1e6)
+    elseif n >= 1e4 then
+        return string.format("%.1fK", n / 1000)
+    end
+    local s = tostring(math.floor(n))
+    local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+    if out:sub(1, 1) == "," then
+        out = out:sub(2)
+    end
+    return out
+end
+
+local function updateBoard()
+    local entries = {}
+    for _, pl in ipairs(Players:GetPlayers()) do
+        local ls = pl:FindFirstChild("leaderstats")
+        if ls then
+            local vals = {}
+            for _, v in ipairs(ls:GetChildren()) do
+                if v:IsA("ValueBase") and type(v.Value) == "number" then
+                    vals[#vals + 1] = v.Value
+                end
+            end
+            if #vals > 0 then
+                entries[#entries + 1] = { name = pl.Name, vals = vals }
+            end
+        end
+    end
+    table.sort(entries, function(a, b)
+        return (a.vals[1] or 0) > (b.vals[1] or 0)
+    end)
+
+    for i = 1, 4 do
+        local r = boardRows[i]
+        local e = entries[i]
+        if e then
+            r.row.Visible = true
+            r.name.Text = e.name
+            r.name.TextColor3 = NAME_COLORS[((i - 1) % #NAME_COLORS) + 1]
+            r.c1.Text = e.vals[1] and fmtNum(e.vals[1]) or ""
+            r.c2.Text = e.vals[2] and fmtNum(e.vals[2]) or ""
+            if e.vals[3] then
+                if e.vals[3] <= 100 then
+                    r.c3.Text = string.format("%d%%", math.floor(e.vals[3]))
+                else
+                    r.c3.Text = fmtNum(e.vals[3])
+                end
+            else
+                r.c3.Text = ""
+            end
+        else
+            r.row.Visible = false
+        end
+    end
+
+    local shown = math.min(#entries, 4)
+    local h = shown * 26
+    board.Size = UDim2.new(1, -24, 0, h)
+    hud.Size = UDim2.fromOffset(HUD_W, 300 + h + (h > 0 and 8 or 0))
+end
+
+local function refreshHudMeta()
+    hudRod.Text = currentRodName()
+    local wlist, elist = scanEnvironmentTexts()
+    if #wlist > 0 then
+        hudWeather.Text = table.concat(wlist, " · ")
+    else
+        hudWeather.Text = "—"
+    end
+    hudEvent1.Text = elist[1] or "—"
+    hudEvent2.Text = elist[2] or ""
+    updateBoard()
+end
+
+------------------------------------------------------------------------
 -- auto-catch engine
 ------------------------------------------------------------------------
 
@@ -585,7 +1220,7 @@ local function collectBars()
     end
     local bars = {}
     for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("GuiObject") and d.Visible then
+        if d:IsA("GuiObject") and d.Visible and not isOwnUi(d) then
             local sz = d.AbsoluteSize
             if sz.X >= 140 and sz.Y >= 8 and sz.Y <= 110 and sz.X / sz.Y >= 2.4 then
                 local children = 0
@@ -681,6 +1316,13 @@ local function updateAutoCatch(now)
             state.lastStatus = "WAIT"
             setStatus("WAITING", "Cast your line — watching for the bar", THEME.Gold)
         end
+        if now < hudRuntime.landedUntil then
+            setHudPhase("LANDED")
+            setHudConfidence(100)
+        else
+            setHudPhase("WAITING")
+            setHudConfidence(-1)
+        end
         return
     end
 
@@ -703,7 +1345,17 @@ local function updateAutoCatch(now)
         zoneHalf = math.min(math.max(liveHalf * 0.85, 0.012), CONFIG.ZoneHalfWidth)
     end
 
-    local inZone = math.abs(rel - zoneCenter) <= zoneHalf
+    local dist = math.abs(rel - zoneCenter)
+    local confPct = math.floor(math.clamp(1 - dist / 0.5, 0, 1) * 100 + 0.5)
+    if now < hudRuntime.landedUntil then
+        setHudPhase("LANDED")
+        setHudConfidence(100)
+    else
+        setHudPhase("REELING")
+        setHudConfidence(confPct)
+    end
+
+    local inZone = dist <= zoneHalf
 
     if inZone then
         if (not detector.fired or CONFIG.MultiClick)
@@ -714,9 +1366,13 @@ local function updateAutoCatch(now)
             state.lastClick = now
             state.perfects = state.perfects + 1
             counterLabel.Text = tostring(state.perfects)
+            hudCaught.Text = tostring(state.perfects)
             if not CONFIG.MultiClick then
                 detector.fired = true
             end
+            hudRuntime.landedUntil = now + 1.8
+            setHudPhase("LANDED")
+            setHudConfidence(100)
             state.lastStatus = "HIT"
             setStatus("PERFECT", string.format("Hit #%d at %.0f%%", state.perfects, rel * 100), THEME.Green)
         end
@@ -757,46 +1413,60 @@ toggleBtn.MouseButton1Click:Connect(function()
         state.lastClick = 0
         state.lastStatus = "ARMING"
         setStatus("ARMING", "Cast your line — watching for the bar", THEME.Gold)
+        hudRuntime.landedUntil = 0
+        hudRuntime.phase = ""
+        hudRuntime.conf = -2
+        hudCaught.Text = tostring(state.perfects)
+        setHudPhase("WAITING")
+        setHudConfidence(-1)
+        refreshHudMeta()
+        hudRoot.Enabled = true
     else
         state.lastStatus = "OFF"
         setStatus("OFF", "Auto Catch disabled", THEME.Muted)
+        hudRoot.Enabled = false
     end
 end)
 
--- dragging
-local dragging = false
-local dragStart = nil
-local startPos = nil
+-- dragging (menu + hud)
+local function makeDraggable(frame, handle)
+    local dragging = false
+    local dragStart = nil
+    local startPos = nil
 
-dragArea.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-        dragging = true
-        dragStart = input.Position
-        startPos = menu.Position
-        input.Changed:Connect(function()
-            if input.UserInputState == Enum.UserInputState.End then
-                dragging = false
-            end
-        end)
-    end
-end)
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
 
-connections[#connections + 1] = UserInputService.InputChanged:Connect(function(input)
-    if not dragging then
-        return
-    end
-    if input.UserInputType == Enum.UserInputType.MouseMovement
-        or input.UserInputType == Enum.UserInputType.Touch then
-        local delta = input.Position - dragStart
-        menu.Position = UDim2.new(
-            startPos.X.Scale,
-            startPos.X.Offset + delta.X,
-            startPos.Y.Scale,
-            startPos.Y.Offset + delta.Y
-        )
-    end
-end)
+    connections[#connections + 1] = UserInputService.InputChanged:Connect(function(input)
+        if not dragging then
+            return
+        end
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
+makeDraggable(menu, dragArea)
+makeDraggable(hud, hudDrag)
 
 -- DEL toggle
 connections[#connections + 1] = UserInputService.InputBegan:Connect(function(input, gameProcessed)
@@ -840,7 +1510,14 @@ connections[#connections + 1] = RunService.RenderStepped:Connect(function(dt)
         end
     end
 
-    updateAutoCatch(os.clock())
+    local now = os.clock()
+
+    if CONFIG.AutoCatch and now - hudRuntime.lastMeta >= 1.5 then
+        hudRuntime.lastMeta = now
+        refreshHudMeta()
+    end
+
+    updateAutoCatch(now)
 end)
 
 ------------------------------------------------------------------------
@@ -855,6 +1532,9 @@ local function destroy()
     end
     pcall(function()
         root:Destroy()
+    end)
+    pcall(function()
+        hudRoot:Destroy()
     end)
     pcall(function()
         snowRoot:Destroy()
