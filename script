@@ -925,6 +925,8 @@ end
 --// Anti-recoil + silent aim hooks
 local Active = true
 local silentTargetPos = nil
+local silentTargetPart = nil
+local silentTargetPlayer = nil
 local originalNamecall = nil
 local originalIndex = nil
 local originalNewindex = nil
@@ -994,9 +996,20 @@ end
 local SHOT_HINTS = {
     "shoot", "fire", "gun", "weapon", "attack", "hit", "shot",
     "bullet", "projectile", "damage", "arrow", "bow", "melee", "swing", "combat",
+    "blaster", "sniper", "rifle", "pistol", "launch", "throw", "cast", "strike", "slash",
 }
 
+-- Any network remote can carry the shot payload; the old name whitelist missed
+-- Voxel Wars' remotes. Accept every real RemoteEvent/RemoteFunction while the
+-- trigger is held, and fall back to name hints for custom wrappers.
 local function isShotRemote(remote)
+    local okClass, classOk = pcall(function()
+        local c = remote.ClassName
+        return c == "RemoteEvent" or c == "RemoteFunction" or c == "UnreliableRemoteEvent"
+    end)
+    if okClass and classOk then
+        return true
+    end
     local name = ""
     pcall(function()
         name = remote.Name
@@ -1019,6 +1032,54 @@ local function isShotRemote(remote)
     return false
 end
 
+local function isFiringNow()
+    return isFiring() or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+end
+
+local function aimDirectionFrom(origin)
+    if not silentTargetPos then
+        return nil
+    end
+    local d = silentTargetPos - origin
+    if d.Magnitude <= 0.01 then
+        return nil
+    end
+    return d
+end
+
+local function rewriteDirection(direction, origin)
+    local d = aimDirectionFrom(origin)
+    if not d then
+        return direction
+    end
+    return d.Unit * direction.Magnitude
+end
+
+local function rewriteRay(ray)
+    if typeof(ray) ~= "Ray" then
+        return ray
+    end
+    local d = aimDirectionFrom(ray.Origin)
+    if not d then
+        return ray
+    end
+    return Ray.new(ray.Origin, d.Unit * ray.Direction.Magnitude)
+end
+
+local function isNearLocalCam(pos)
+    local cam = workspace.CurrentCamera
+    local camPos = cam and cam.CFrame.Position
+    if camPos and (pos - camPos).Magnitude < 18 then
+        return true
+    end
+    local char = LocalPlayer.Character
+    local head = char and char:FindFirstChild("Head")
+    if head and (pos - head.Position).Magnitude < 12 then
+        return true
+    end
+    return false
+end
+
 local function installHooks()
     if hooksInstalled or not hookmetamethod or not getnamecallmethod then
         return
@@ -1030,49 +1091,98 @@ local function installHooks()
             if Active and Config.SilentAim and silentTargetPos ~= nil then
                 local method = getnamecallmethod()
 
-                if method == "Raycast" and self == workspace
-                    and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+                -- Keep one cached Mouse object so the __index Hit/Target/UnitRay
+                -- override is seen no matter how the game asks for the mouse.
+                if method == "GetMouse" and self == LocalPlayer then
+                    return localMouse
+                end
+
+                -- World ray family: hit-scan weapons.
+                if self == workspace and isFiringNow() then
                     local args = { ... }
-                    local origin = args[1]
-                    local direction = args[2]
-                    if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
-                        local cam = workspace.CurrentCamera
-                        local camPos = cam and cam.CFrame.Position or origin
-                        local dir = silentTargetPos - origin
-                        if (origin - camPos).Magnitude < 20
-                            and direction.Magnitude > 0.01
-                            and dir.Magnitude > 0.01 then
-                            args[2] = dir.Unit * direction.Magnitude
+                    if (method == "Raycast" or method == "FindPartOnRay"
+                        or method == "FindPartOnRayWithIgnoreList"
+                        or method == "FindPartOnRayWithWhitelist") then
+                        local origin, direction = args[1], args[2]
+                        if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
+                            if direction.Magnitude > 0.01 and isNearLocalCam(origin) then
+                                args[2] = rewriteDirection(direction, origin)
+                                return originalNamecall(self, table.unpack(args))
+                            end
+                        elseif typeof(origin) == "Ray" then
+                            local r = rewriteRay(origin)
+                            if r ~= origin then
+                                args[1] = r
+                                return originalNamecall(self, table.unpack(args))
+                            end
+                        end
+                    elseif method == "Spherecast" or method == "Blockcast"
+                        or method == "ShapeCast" or method == "CylinderCast"
+                        or method == "ShapeCastAll" or method == "BlockcastAll" then
+                        local origin = args[1]
+                        local direction = args[3]
+                        if typeof(origin) == "Vector3" and typeof(direction) == "Vector3"
+                            and direction.Magnitude > 0.01 and isNearLocalCam(origin) then
+                            args[3] = rewriteDirection(direction, origin)
                             return originalNamecall(self, table.unpack(args))
                         end
                     end
-                elseif method == "FireServer" or method == "InvokeServer" then
-                    if isShotRemote(self) then
-                        local args = { ... }
-                        local cam = workspace.CurrentCamera
-                        local origin = cam and cam.CFrame.Position or Vector3.new()
-                        local changed = false
-                        for i = 1, #args do
-                            local v = args[i]
-                            if typeof(v) == "Vector3" then
-                                local mag = v.Magnitude
-                                local dir = silentTargetPos - origin
-                                if mag > 0.01 and mag <= 1.5 and dir.Magnitude > 0.01 then
-                                    args[i] = dir.Unit * mag
+                end
+
+                -- Camera ray helpers used with workspace raycasting.
+                if method == "ScreenPointToRay" or method == "ViewportPointToRay" then
+                    local camera = workspace.CurrentCamera
+                    if camera and self == camera and isFiringNow() then
+                        local packed = table.pack(...)
+                        local ok, ray = pcall(function()
+                            return originalNamecall(self, table.unpack(packed, 1, packed.n))
+                        end)
+                        if ok and typeof(ray) == "Ray" then
+                            return rewriteRay(ray)
+                        end
+                    end
+                end
+
+                -- Network payload: gun remotes carry the aim as vectors/CFrames.
+                if (method == "FireServer" or method == "InvokeServer")
+                    and isShotRemote(self) and isFiringNow() then
+                    local args = { ... }
+                    local camera = workspace.CurrentCamera
+                    local origin = camera and camera.CFrame.Position or Vector3.new()
+                    local changed = false
+                    for i = 1, #args do
+                        local v = args[i]
+                        if typeof(v) == "Vector3" then
+                            local mag = v.Magnitude
+                            if mag > 0.01 and mag <= 2.5 then
+                                -- unit/normalized/velocity direction
+                                if aimDirectionFrom(origin) then
+                                    args[i] = rewriteDirection(v, origin)
                                     changed = true
                                 end
-                            elseif typeof(v) == "CFrame" then
-                                local pos = v.Position
-                                if (pos - origin).Magnitude < 20
-                                    and (silentTargetPos - pos).Magnitude > 0.01 then
-                                    args[i] = CFrame.lookAt(pos, silentTargetPos)
+                            elseif mag > 2.5 and not isNearLocalCam(v) then
+                                -- world position payload (hit position / target point)
+                                local chosen = (silentTargetPos - origin).Magnitude > 0.01
+                                if chosen then
+                                    args[i] = silentTargetPos
                                     changed = true
                                 end
                             end
+                        elseif typeof(v) == "CFrame" then
+                            if (silentTargetPos - v.Position).Magnitude > 0.01 then
+                                args[i] = CFrame.lookAt(v.Position, silentTargetPos)
+                                changed = true
+                            end
+                        elseif typeof(v) == "Ray" then
+                            local r = rewriteRay(v)
+                            if r ~= v then
+                                args[i] = r
+                                changed = true
+                            end
                         end
-                        if changed then
-                            return originalNamecall(self, table.unpack(args))
-                        end
+                    end
+                    if changed then
+                        return originalNamecall(self, table.unpack(args))
                     end
                 end
             end
@@ -1081,11 +1191,24 @@ local function installHooks()
         end)
 
         originalIndex = hookmetamethod(game, "__index", function(self, key)
-            if Active and Config.SilentAim and silentTargetPos ~= nil
-                and key == "Hit" and self == localMouse then
-                local cam = workspace.CurrentCamera
-                if cam then
-                    return CFrame.lookAt(cam.CFrame.Position, silentTargetPos)
+            if Active and Config.SilentAim and silentTargetPos ~= nil then
+                if self == localMouse then
+                    if key == "Hit" then
+                        local cam = workspace.CurrentCamera
+                        if cam then
+                            return CFrame.lookAt(cam.CFrame.Position, silentTargetPos)
+                        end
+                    elseif key == "Target" then
+                        return silentTargetPart
+                    elseif key == "UnitRay" then
+                        local cam = workspace.CurrentCamera
+                        if cam and silentTargetPart then
+                            return Ray.new(cam.CFrame.Position,
+                                (silentTargetPos - cam.CFrame.Position).Unit)
+                        end
+                    elseif key == "X" or key == "Y" then
+                        -- legacy pixel fields stay real; only 3D hit data changes
+                    end
                 end
             end
             return originalIndex(self, key)
@@ -1156,8 +1279,12 @@ RunService:BindToRenderStep("AxiomCamera", Enum.RenderPriority.Camera.Value + 1,
     end
 
     silentTargetPos = nil
+    silentTargetPart = nil
+    silentTargetPlayer = nil
     if Config.SilentAim and target and targetHead then
         silentTargetPos = targetHead.Position
+        silentTargetPart = targetHead
+        silentTargetPlayer = target
     end
 
     local aiming = false
@@ -1283,6 +1410,8 @@ end)
 local function Destroy()
     Active = false
     silentTargetPos = nil
+    silentTargetPart = nil
+    silentTargetPlayer = nil
 
     pcall(function()
         RunService:UnbindFromRenderStep("AxiomCamera")
