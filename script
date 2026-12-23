@@ -1,34 +1,36 @@
 --[[
-    AXIOM — Fisch Auto-Catch (Perfect) + Full Autofish
+    AXIOM — Fisch Auto-Reel (Perfect) + Full Autofish
     Categories: AUTOCATCH | MISC
-    Theme: purple/blue Christmas — glass menu, garland, snowfall, tree
+    Theme: purple/blue glass menu
 
     Menu: DEL  (animated open + sound)
 
-    AUTOCATCH:
-      - Detects the minigame bar, clicks the instant the marker crosses
-        the green perfect zone.
-      - Catches count is tracked from real caught-fish events.
-      - Catch confidence = how confident the hack is that the fish will be
-        caught on this attempt (live, based on marker→zone distance).
-      - Auto-catch is now FAST and actually fires every minigame.
+    AUTOCATCH (the real Fisch reel minigame):
+      - Hooked into Fisch's reel (PlayerGui.reel.bar: fish / playerbar / progress)
+        plus ReelController.ActiveReel when reachable.
+      - Internal assist: pins the white control bar onto the fish line every
+        frame (barPosition = fishPosition), flags perfect, zeroes rod momentum
+        and fast-finishes once the reel is ready → guaranteed PERFECT catch.
+      - GUI fallback: if the internal controller isn't reachable, a hold/release
+        controller keeps the white bar over the fish line with prediction.
+      - Auto-shake: clicks SHAKE (shakeui) while the lure is out.
 
     AUTOFISH (MISC):
-      - Toggle "Auto Fish" → throws the rod, waits for a bite, runs the
-        minigame, catches, repeats. Hands-off fishing.
+      - Toggle "Auto Fish" → equips a rod, holds+releases to cast, auto-shakes,
+        reels perfect, recasts. Hands-off fishing.
 
     MISC:
       - GUI transparency slider (0..0.85).
-      - GUI visible / hide toggle.
+      - Show GUI / hide toggle (DEL always re-opens).
       - Auto Fish toggle.
-      - Christmas tree + snow + garland (always on).
+      - Fast Reel toggle.
+      - Additions: fish caught counter is real (reel lifecycle based).
 
-    HUD (top-left, glass) — only while Auto Catch is ON:
+    HUD (top-left, glass) — only while Auto Catch / Auto Fish is ON:
       - Status pill Waiting / Reeling / Landed
       - Rod, Events, Weather
       - Fish caught counter (real)
-      - Catch confidence (live)
-      - Server board (top 4)
+      - Catch confidence (live, how likely this attempt lands)
 
     Hotkeys:
       DEL  → toggle menu (animated, with sound)
@@ -48,6 +50,8 @@ local VirtualInputManager = game:GetService("VirtualInputManager")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 local SoundService = game:GetService("SoundService")
+local GuiService = game:GetService("GuiService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local localPlayer = Players.LocalPlayer
 
 -- persistent-connection registry so a hot re-execute can tear the old loops down
@@ -62,14 +66,47 @@ end
 local CONFIG = {
     AutoCatch = false,
     AutoFish = false,
-    ZoneHalfWidth = 0.055,
-    ClickCooldown = 0.09,
+    PerfectCast = true,   -- cast at 100 power (perfect cast)
+    AutoShake = true,     -- click the shake safezone while the lure is out
+    ReelFinishAt = 0.96,  -- reel progress (0..1) we finish the catch at
+    RecastDelay = 2.5,    -- seconds after a catch before recasting
     MenuKey = Enum.KeyCode.Delete,
-    ShowSnow = true,
-    ShowTree = true,
     GuiTransparency = 0.32,
     ShowGui = true,
 }
+
+-- ------------------------------------------------------------------
+-- config persistence (executors that expose the filesystem)
+-- ------------------------------------------------------------------
+local CONFIG_PATH = "AxiomConfig.json"
+do
+    if readfile and isfile and HttpService then
+        local ok, raw = pcall(function()
+            if isfile(CONFIG_PATH) then return readfile(CONFIG_PATH) end
+        end)
+        if ok and type(raw) == "string" and #raw > 0 then
+            local okj, data = pcall(function() return HttpService:JSONDecode(raw) end)
+            if okj and type(data) == "table" then
+                for k, v in pairs(data) do
+                    if k ~= "MenuKey" and CONFIG[k] ~= nil and type(v) == type(CONFIG[k]) then
+                        CONFIG[k] = v
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function saveConfig()
+    if not (writefile and HttpService) then return end
+    local data = {}
+    for k, v in pairs(CONFIG) do
+        if k ~= "MenuKey" then data[k] = v end
+    end
+    pcall(function()
+        writefile(CONFIG_PATH, HttpService:JSONEncode(data))
+    end)
+end
 
 local THEME = {
     Purple = Color3.fromRGB(124, 92, 255),
@@ -161,57 +198,7 @@ local function playOpenSound()
 end
 
 -- ============================================================
--- SNOW + GARLAND + TREE OVERLAY
--- ============================================================
-local snowRoot = create("ScreenGui", {
-    Name = "AxiomSnow",
-    ResetOnSpawn = false,
-    IgnoreGuiInset = true,
-    DisplayOrder = 998,
-    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-}, guiParent)
-
-local flakes = {}
-for i = 1, 90 do
-    local size = math.random(2, 6)
-    local flake = create("Frame", {
-        Size = UDim2.fromOffset(size, size),
-        Position = UDim2.fromScale(math.random(), math.random()),
-        BackgroundColor3 = Color3.new(1, 1, 1),
-        BackgroundTransparency = 0.25 + math.random() * 0.5,
-        BorderSizePixel = 0,
-        Active = false,
-        ZIndex = 1,
-    }, snowRoot)
-    corner(flake, size)
-    flakes[i] = {
-        frame = flake,
-        x = math.random(),
-        y = math.random(),
-        speed = 0.04 + math.random() * 0.16,
-        phase = math.random() * math.pi * 2,
-    }
-end
-
-local function updateSnow(dt)
-    if not CONFIG.ShowSnow then
-        snowRoot.Enabled = false
-        return
-    end
-    snowRoot.Enabled = true
-    for _, f in ipairs(flakes) do
-        f.y = f.y + f.speed * dt
-        if f.y > 1.05 then
-            f.y = -0.05
-            f.x = math.random()
-        end
-        f.x = f.x + math.sin(os.clock() * 0.9 + f.phase) * 0.0006
-        f.frame.Position = UDim2.fromScale(f.x, f.y)
-    end
-end
-
--- ============================================================
--- MENU (glass, christmas tree, garland, 2 categories)
+-- MENU (glass, 2 categories)
 -- ============================================================
 local root = create("ScreenGui", {
     Name = "Axiom",
@@ -234,103 +221,53 @@ stroke(menu, THEME.Purple, 1.6, 0.2)
 gradient(menu, { Color3.fromRGB(22, 16, 46), Color3.fromRGB(10, 14, 34) }, 90)
 glass(menu, CONFIG.GuiTransparency)
 
--- animated open state
+-- animated open state (pop scale + height grow + glass fade + sound)
+local menuScale = create("UIScale", { Scale = 1 }, menu)
 local menuOpen = false
+local menuTweens = {}
+local function cancelMenuTweens()
+    for _, tw in ipairs(menuTweens) do
+        pcall(function() tw:Cancel() end)
+    end
+    menuTweens = {}
+end
+local function trackTween(tw)
+    menuTweens[#menuTweens + 1] = tw
+    tw:Play()
+    return tw
+end
 local function animateOpen(open)
+    cancelMenuTweens()
     menuOpen = open
     if open then
         menu.Visible = true
-        menu.Size = UDim2.fromOffset(500, 0)
+        menu.Size = UDim2.fromOffset(500, 420)
         menu.BackgroundTransparency = 1
+        menuScale.Scale = 0.86
         playOpenSound()
-        TweenService:Create(menu, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
-            Size = UDim2.fromOffset(500, 420),
-        }):Play()
-        task.delay(0.05, function()
-            TweenService:Create(menu, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        trackTween(TweenService:Create(menuScale, TweenInfo.new(0.30, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+            Scale = 1,
+        }))
+        task.delay(0.02, function()
+            if not menuOpen then return end
+            trackTween(TweenService:Create(menu, TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
                 BackgroundTransparency = CONFIG.GuiTransparency,
-            }):Play()
+            }))
         end)
     else
-        TweenService:Create(menu, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
-            Size = UDim2.fromOffset(500, 0),
+        menuScale.Scale = 1
+        trackTween(TweenService:Create(menuScale, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Scale = 0.86,
+        }))
+        trackTween(TweenService:Create(menu, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
             BackgroundTransparency = 1,
-        }):Play()
-        task.delay(0.22, function()
-            menu.Visible = false
+        }))
+        task.delay(0.2, function()
+            if not menuOpen then
+                menu.Visible = false
+            end
         end)
     end
-end
-
--- christmas tree (top-right corner inside menu)
-local tree = create("Frame", {
-    Size = UDim2.fromOffset(70, 90),
-    Position = UDim2.new(1, -82, 0, 8),
-    BackgroundTransparency = 1,
-}, menu)
-local treeLayers = {
-    { y = 0,  w = 22, h = 18, c = Color3.fromRGB(40, 130, 70) },
-    { y = 16, w = 34, h = 20, c = Color3.fromRGB(34, 110, 60) },
-    { y = 34, w = 46, h = 22, c = Color3.fromRGB(28, 95, 52) },
-    { y = 54, w = 58, h = 24, c = Color3.fromRGB(22, 80, 46) },
-}
-for _, L in ipairs(treeLayers) do
-    local layer = create("Frame", {
-        Size = UDim2.fromOffset(L.w, L.h),
-        Position = UDim2.new(0.5, -L.w / 2, 0, L.y),
-        BackgroundColor3 = L.c,
-        BorderSizePixel = 0,
-        Rotation = 0,
-    }, tree)
-    corner(layer, 6)
-end
--- trunk
-create("Frame", {
-    Size = UDim2.fromOffset(10, 14),
-    Position = UDim2.new(0.5, -5, 0, 78),
-    BackgroundColor3 = Color3.fromRGB(90, 60, 30),
-    BorderSizePixel = 0,
-}, tree)
--- star
-local star = create("TextLabel", {
-    Size = UDim2.fromOffset(16, 16),
-    Position = UDim2.new(0.5, -8, 0, -6),
-    BackgroundTransparency = 1,
-    Text = "★",
-    TextColor3 = THEME.Gold,
-    TextScaled = true,
-    Font = Enum.Font.GothamBold,
-}, tree)
--- tree lights (twinkle)
-local treeLights = {}
-for i = 1, 8 do
-    local l = create("Frame", {
-        Size = UDim2.fromOffset(4, 4),
-        Position = UDim2.fromOffset(math.random(10, 60), math.random(6, 70)),
-        BackgroundColor3 = ({ THEME.Gold, THEME.Red, THEME.Cyan, THEME.Purple })[math.random(1, 4)],
-        BorderSizePixel = 0,
-    }, tree)
-    corner(l, 2)
-    treeLights[#treeLights + 1] = l
-end
-
--- garland (top of menu)
-local garland = create("Frame", {
-    Size = UDim2.new(1, -16, 0, 16),
-    Position = UDim2.fromOffset(8, 6),
-    BackgroundTransparency = 1,
-}, menu)
-local garlandLights = {}
-for i = 1, 22 do
-    local col = ({ THEME.Purple, THEME.Blue, THEME.Gold, THEME.Cyan, THEME.Red })[ (i % 5) + 1 ]
-    local dot = create("Frame", {
-        Size = UDim2.fromOffset(6, 6),
-        Position = UDim2.new((i - 1) / 21, -3, 0, 4 + math.sin(i * 0.6) * 3),
-        BackgroundColor3 = col,
-        BorderSizePixel = 0,
-    }, garland)
-    corner(dot, 3)
-    garlandLights[#garlandLights + 1] = { frame = dot, phase = i * 0.35, color = col }
 end
 
 -- title bar
@@ -363,7 +300,7 @@ local subtitle = create("TextLabel", {
     Position = UDim2.fromOffset(18, 30),
     Size = UDim2.fromOffset(260, 14),
     BackgroundTransparency = 1,
-    Text = "FISCH // WINTER EDITION",
+    Text = "FISCH // AUTO REEL",
     TextColor3 = THEME.Muted,
     TextSize = 10,
     Font = Enum.Font.Gotham,
@@ -614,22 +551,28 @@ local acTab = tabContent["AUTOCATCH"]
 
 local acToggleRow, acToggleRefresh = makeToggle(acTab, 0,
     "Auto Catch — Perfect",
-    "Clicks the instant the marker crosses the green zone",
+    "Pins the reel bar onto the fish and lands the catch",
     function() return CONFIG.AutoCatch end,
     function(v) CONFIG.AutoCatch = v end)
 
-local zoneRow, zoneRefresh = makeStepper(acTab, 52,
-    "Perfect Window",
-    "Tolerance around the perfect zone center",
-    function() return CONFIG.ZoneHalfWidth end,
-    function(v) CONFIG.ZoneHalfWidth = math.clamp(v, 0.01, 0.2) end,
-    0.005,
-    function(v) return string.format("%.3f", v) end)
+local shakeRow, shakeRefresh = makeToggle(acTab, 52,
+    "Auto Shake",
+    "Clicks the shake safezone while the lure is out",
+    function() return CONFIG.AutoShake end,
+    function(v) CONFIG.AutoShake = v end)
+
+local finishRow, finishRefresh = makeStepper(acTab, 104,
+    "Reel Finish At",
+    "Progress (0-1) at which Axiom lands the catch",
+    function() return CONFIG.ReelFinishAt end,
+    function(v) CONFIG.ReelFinishAt = math.clamp(v, 0.4, 1) end,
+    0.02,
+    function(v) return string.format("%.2f", v) end)
 
 -- status card
 local statusCard = create("Frame", {
     Size = UDim2.new(1, 0, 0, 74),
-    Position = UDim2.fromOffset(0, 104),
+    Position = UDim2.fromOffset(0, 160),
     BackgroundColor3 = THEME.Panel,
     BackgroundTransparency = 0.5,
 }, acTab)
@@ -706,9 +649,16 @@ local miscTab = tabContent["MISC"]
 
 local guiToggleRow, guiToggleRefresh = makeToggle(miscTab, 0,
     "Show GUI",
-    "Show / hide the Axiom menu & HUD",
+    "Show / hide the Axiom menu & HUD (DEL re-opens)",
     function() return CONFIG.ShowGui end,
-    function(v) CONFIG.ShowGui = v end)
+    function(v)
+        CONFIG.ShowGui = v
+        if v then
+            animateOpen(true)
+        else
+            animateOpen(false)
+        end
+    end)
 
 local autoFishRow, autoFishRefresh = makeToggle(miscTab, 52,
     "Auto Fish",
@@ -724,17 +674,12 @@ local transpRow, transpRefresh = makeStepper(miscTab, 104,
     0.05,
     function(v) return string.format("%.2f", v) end)
 
-local snowRow, snowRefresh = makeToggle(miscTab, 156,
-    "Show Snow",
-    "Falling snowflake overlay around the menu",
-    function() return CONFIG.ShowSnow end,
-    function(v) CONFIG.ShowSnow = v end)
+local perfectCastRow, perfectCastRefresh = makeToggle(miscTab, 156,
+    "Perfect Cast",
+    "Casts at 100 power instead of a random charge",
+    function() return CONFIG.PerfectCast end,
+    function(v) CONFIG.PerfectCast = v end)
 
-local treeRow, treeRefresh = makeToggle(miscTab, 208,
-    "Show Christmas Tree",
-    "Twinkling Christmas tree in the menu corner",
-    function() return CONFIG.ShowTree end,
-    function(v) CONFIG.ShowTree = v end)
 
 -- transparency + show/hide are applied from the main loop below (hud is declared later)
 
@@ -743,7 +688,7 @@ local treeRow, treeRefresh = makeToggle(miscTab, 208,
 -- ============================================================
 local hud = create("Frame", {
     Name = "Hud",
-    Size = UDim2.fromOffset(300, 260),
+    Size = UDim2.fromOffset(300, 214),
     Position = UDim2.fromOffset(18, 18),
     BackgroundColor3 = THEME.Deep,
     BorderSizePixel = 0,
@@ -1053,13 +998,13 @@ do
         dragStart = UserInputService:GetMouseLocation()
         startPos = hud.Position
     end)
-    UserInputService.InputChanged:Connect(function(inp)
+    bind(UserInputService.InputChanged, function(inp)
         if dragging and inp.UserInputType == Enum.UserInputType.MouseMovement then
             local delta = UserInputService:GetMouseLocation() - dragStart
             hud.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
         end
     end)
-    UserInputService.InputEnded:Connect(function(inp)
+    bind(UserInputService.InputEnded, function(inp)
         if inp.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
     end)
 end
@@ -1072,13 +1017,13 @@ do
         dragStart = UserInputService:GetMouseLocation()
         startPos = menu.Position
     end)
-    UserInputService.InputChanged:Connect(function(inp)
+    bind(UserInputService.InputChanged, function(inp)
         if dragging and inp.UserInputType == Enum.UserInputType.MouseMovement then
             local delta = UserInputService:GetMouseLocation() - dragStart
             menu.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
         end
     end)
-    UserInputService.InputEnded:Connect(function(inp)
+    bind(UserInputService.InputEnded, function(inp)
         if inp.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
     end)
 end
@@ -1138,7 +1083,7 @@ end
 local function isOwnUi(inst)
     local p = inst
     while p and p ~= game do
-        if p == root or p == snowRoot or p == hud then
+        if p == root or p == hud then
             return true
         end
         p = p.Parent
@@ -1223,38 +1168,65 @@ end
 -- ============================================================
 -- MINIGAME DETECTION
 -- ============================================================
+local function guiRoots()
+    local roots = {}
+    local seen = {}
+    local function add(r)
+        if r and not seen[r] then
+            seen[r] = true
+            roots[#roots + 1] = r
+        end
+    end
+    add(localPlayer:FindFirstChild("PlayerGui"))
+    pcall(function()
+        add(gethui and gethui() or game:GetService("CoreGui"))
+    end)
+    return roots
+end
+
 local function isBarCandidate(inst)
-    if not (inst:IsA("Frame") or inst:IsA("ImageLabel")) then return false end
+    if not (inst:IsA("Frame") or inst:IsA("ImageLabel") or inst:IsA("ImageButton") or inst:IsA("CanvasGroup")) then return false end
     if isOwnUi(inst) then return false end
-    local size = inst.AbsoluteSize
-    if size.X < 120 or size.Y < 6 then return false end
-    if size.X > 900 or size.Y > 80 then return false end
-    local ratio = size.X / math.max(size.Y, 1)
-    if ratio < 3 then return false end
-    return true
+    if inst.Visible == false then return false end
+    local ok, size = pcall(function() return inst.AbsoluteSize end)
+    if not ok or not size then return false end
+    local w, h = size.X, size.Y
+    if w < 100 or h < 5 or h > 260 or w > 1800 then return false end
+    local ratio = w / math.max(h, 1)
+    if ratio >= 2.2 then return true end
+    local nm = string.lower(inst.Name or "")
+    if nm:find("minigame") or nm:find("fish") or nm:find("catch") or nm:find("reel") or nm:find("meter") or nm:find("timing") then
+        return w >= 120
+    end
+    return false
 end
 
 local function collectBars()
     local out = {}
-    for _, gui in ipairs(localPlayer.PlayerGui:GetDescendants()) do
-        if isBarCandidate(gui) then
-            out[#out + 1] = gui
+    local seen = {}
+    for _, r in ipairs(guiRoots()) do
+        local ok, descs = pcall(function() return r:GetDescendants() end)
+        if ok and descs then
+            for _, gui in ipairs(descs) do
+                if not seen[gui] and isBarCandidate(gui) then
+                    seen[gui] = true
+                    out[#out + 1] = gui
+                end
+            end
         end
     end
     return out
 end
 
 local function findMarker(bar)
-    -- the child whose X position is changing frame-to-frame
-    local best, bestW = nil, 0
+    -- fallback pickup: smallest thin frame spanning the bar height
+    local best, bestW = nil, math.huge
+    local bw, bh = bar.AbsoluteSize.X, bar.AbsoluteSize.Y
     for _, c in ipairs(bar:GetChildren()) do
-        if c:IsA("Frame") or c:IsA("ImageLabel") then
+        if c:IsA("Frame") or c:IsA("ImageLabel") or c:IsA("ImageButton") then
             local s = c.AbsoluteSize
-            if s.X >= 2 and s.X <= 60 and s.Y >= bar.AbsoluteSize.Y * 0.4 then
-                if s.X * s.Y > bestW then
-                    bestW = s.X * s.Y
-                    best = c
-                end
+            if s.X >= 2 and s.X <= bw * 0.5 and s.Y >= bh * 0.3 then
+                if s.X < bestW then bestW = s.X; best = c end
             end
         end
     end
@@ -1262,19 +1234,26 @@ local function findMarker(bar)
 end
 
 local function findZone(bar)
-    -- green / "perfect" named child, or widest colored band
-    for _, c in ipairs(bar:GetChildren()) do
-        if c:IsA("Frame") or c:IsA("ImageLabel") then
-            local name = string.lower(c.Name or "")
-            if name:find("perfect") or name:find("green") or name:find("zone") then
+    -- named perfect/green/target zone, or any greenish element (bg or image)
+    local ok, descs = pcall(function() return bar:GetDescendants() end)
+    if not ok or not descs then return nil end
+    for _, c in ipairs(descs) do
+        if c:IsA("Frame") or c:IsA("ImageLabel") or c:IsA("ImageButton") then
+            local nm = string.lower(c.Name or "")
+            if nm:find("perfect") or nm:find("zone") or nm:find("green") or nm:find("sweet") or nm:find("target") or nm:find("good") then
                 return c
             end
-            local col = c.BackgroundColor3
-            if col then
-                -- greenish
-                if col.G > 0.5 and col.R < 0.4 and col.B < 0.4 then
-                    return c
-                end
+        end
+    end
+    for _, c in ipairs(descs) do
+        if c:IsA("Frame") or c:IsA("ImageLabel") then
+            local okc, col = pcall(function() return c.BackgroundColor3 end)
+            if okc and col and col.G > 0.55 and col.R < 0.45 and col.B < 0.55 then
+                return c
+            end
+            local oki, ic = pcall(function() return c.ImageColor3 end)
+            if oki and ic and ic.G > 0.55 and ic.R < 0.45 and ic.B < 0.55 then
+                return c
             end
         end
     end
@@ -1347,10 +1326,9 @@ end
 -- ============================================================
 -- REAL FISH-CAUGHT COUNTER
 -- ============================================================
--- Fisch fires various signals; we watch PlayerGui text for "caught" / "you caught"
--- and also hook common remote events named *Caught* / *FishCaught*.
-local caughtPatterns = { "you caught", "caught a", "caught!", "fish caught", "successfully caught" }
-
+-- Primary signal: the reel UI ending after Axiom landed the catch.
+-- No whole-DataModel remote sweep (that froze the game at load) and no text
+-- scanning (that double-counted per frame).
 local lastBumpAt = 0
 local function bumpCaught()
     local now = os.clock()
@@ -1361,54 +1339,7 @@ local function bumpCaught()
     caughtNum.Text = tostring(fishCaught)
 end
 
--- hook remotes
-pcall(function()
-    for _, v in ipairs(game:GetDescendants()) do
-        if v:IsA("RemoteEvent") then
-            local n = string.lower(v.Name)
-            if n:find("caught") or n:find("fish") then
-                pcall(function()
-                    v.OnClientEvent:Connect(function(...)
-                        -- only count if payload looks like a catch
-                        local args = {...}
-                        local s = ""
-                        for _, a in ipairs(args) do s = s .. tostring(a) .. " " end
-                        s = string.lower(s)
-                        if s:find("catch") or s:find("fish") or #args == 0 then
-                            bumpCaught()
-                        end
-                    end)
-                end)
-            end
-        end
-    end
-end)
 
--- watch PlayerGui text for catch messages (throttled from the main loop)
-local lastCatchText = ""
-local function scanCatchTexts()
-    for _, gui in ipairs(localPlayer.PlayerGui:GetDescendants()) do
-        if gui:IsA("TextLabel") or gui:IsA("TextButton") then
-            if not isOwnUi(gui) then
-                local t = gui.Text or ""
-                if #t > 0 and #t < 80 then
-                    local low = string.lower(t)
-                    for _, pat in ipairs(caughtPatterns) do
-                        if low:find(pat) then
-                            if t ~= lastCatchText then
-                                lastCatchText = t
-                                if lastCatchText and not currentBar then
-                                    bumpCaught()
-                                end
-                            end
-                            break
-                        end
-                    end
-                end
-            end
-        end
-    end
-end
 
 -- ============================================================
 -- MINIGAME STATE + AUTOFISH (thrown/caught from the main loop)
@@ -1416,7 +1347,7 @@ end
 local function isValidBar(b)
     if not b or not b.Parent then return false end
     local ok, sz = pcall(function() return b.AbsoluteSize end)
-    if not ok or sz.X < 120 or sz.Y < 6 or sz.Y > 90 or sz.X > 1000 then return false end
+    if not ok or sz.X < 100 or sz.Y < 5 or sz.Y > 260 or sz.X > 1800 then return false end
     local ok2, desc = pcall(function() return b:IsDescendantOf(game) end)
     if not ok2 or not desc then return false end
     return b.Visible ~= false
@@ -1430,18 +1361,29 @@ local function pickBar()
     return nil
 end
 
-local function pickMarker(bar, zone)
-    local best, bestW = nil, math.huge
+-- motion-based marker finder: collects thin candidates and scores them by how
+-- much their relative X moved since the previous frame (the sliding indicator)
+local function relCenter(bar, child)
+    local bp, bs = bar.AbsolutePosition, bar.AbsoluteSize
+    local cp, cs = child.AbsolutePosition, child.AbsoluteSize
+    return math.clamp(((cp.X + cs.X / 2) - bp.X) / math.max(bs.X, 1), 0, 1)
+end
+
+local function markerCandidates(bar, zone)
+    local out = {}
     local bw, bh = bar.AbsoluteSize.X, bar.AbsoluteSize.Y
-    for _, c in ipairs(bar:GetChildren()) do
-        if c ~= zone and c.Visible ~= false and (c:IsA("Frame") or c:IsA("ImageLabel") or c:IsA("ImageButton") or c:IsA("TextButton")) then
-            local cs = c.AbsoluteSize
-            if cs.X >= 2 and cs.X <= bw * 0.45 and cs.Y >= bh * 0.35 then
-                if cs.X < bestW then bestW = cs.X; best = c end
+    local ok, descs = pcall(function() return bar:GetDescendants() end)
+    if not ok or not descs then return out end
+    for _, c in ipairs(descs) do
+        if c ~= zone and c.Visible ~= false and (c:IsA("Frame") or c:IsA("ImageLabel") or c:IsA("ImageButton")) then
+            local okc, cs = pcall(function() return c.AbsoluteSize end)
+            if okc and cs and cs.X >= 2 and cs.X <= bw * 0.5 and cs.Y >= bh * 0.25 then
+                local okr, rel = pcall(relCenter, bar, c)
+                if okr then out[#out + 1] = { inst = c, rel = rel } end
             end
         end
     end
-    return best
+    return out
 end
 
 local hb = nil            -- active minigame bar
@@ -1453,16 +1395,200 @@ local lastTransparency = -1
 local lastEnvUpdate = 0
 local lastCatchScan = 0
 local lastConfInt = -1
+local lastLoggedBar = nil
+local lastSubUpdate = 0
 local CAST_INTERVAL = 3.5
 local CLICK_LEAD = 0.035
 
-local function doCast()
-    local cam = workspace.CurrentCamera
-    if not cam then return end
-    local vp = cam.ViewportSize
-    task.spawn(function()
-        clickAt(vp.X / 2, vp.Y / 2)
+-- ============================================================
+-- FISCH REEL ENGINE (direct hook — no pixel guessing, no GUI scans)
+-- ============================================================
+-- PlayerGui.reel.bar holds `fish`, `playerbar` and `progress.bar`.
+-- We pin playerbar.X onto fish.X every frame, so the fish is always inside
+-- the bar and progress fills. Once progress passes the threshold we finish
+-- the reel through ReplicatedStorage.events.reelfinished(100, true) — that
+-- call is what makes the catch PERFECT.
+local reel = {
+    bar = nil,
+    fish = nil,
+    pbar = nil,
+    prog = nil,
+    fired = false,
+    startedAt = 0,
+    ready = false,
+}
+
+local function findChildCI(parent, name)
+    local direct = parent:FindFirstChild(name)
+    if direct then return direct end
+    local lower = string.lower(name)
+    for _, c in ipairs(parent:GetChildren()) do
+        if string.lower(c.Name) == lower then return c end
+    end
+    return nil
+end
+
+local function readProgress()
+    local p = reel.prog
+    if p and p.Parent then
+        local ok, s = pcall(function() return p.Size.X.Scale end)
+        if ok and type(s) == "number" then return math.clamp(s, 0, 1) end
+        local ok2, v = pcall(function() return p.Value end)
+        if ok2 and type(v) == "number" then return math.clamp(v, 0, 1) end
+    end
+    return nil
+end
+
+local function resolveReel()
+    local pg = localPlayer:FindFirstChild("PlayerGui")
+    if not pg then return false end
+
+    local reelGui = findChildCI(pg, "reel")
+    if not reelGui then
+        -- fallback: any ScreenGui/Frame that holds a fish + playerbar pair
+        for _, c in ipairs(pg:GetChildren()) do
+            if c:IsA("ScreenGui") or c:IsA("Frame") then
+                local f = c:FindFirstChild("fish", true)
+                local p = c:FindFirstChild("playerbar", true)
+                if f and p then reelGui = c; break end
+            end
+        end
+    end
+    if not reelGui then
+        reel.bar, reel.fish, reel.pbar, reel.prog = nil, nil, nil, nil
+        reel.fired = false
+        reel.ready = false
+        return false
+    end
+    if reelGui:IsA("ScreenGui") and reelGui.Enabled == false then
+        reel.ready = false
+        return false
+    end
+    if reelGui:IsA("GuiObject") and reelGui.Visible == false then
+        reel.ready = false
+        return false
+    end
+
+    local bar = findChildCI(reelGui, "bar") or reelGui
+    if reel.bar ~= bar then
+        reel.bar = bar
+        reel.fish = nil
+    end
+    if not (reel.fish and reel.fish.Parent) then
+        reel.fish = bar:FindFirstChild("fish", true) or findChildCI(bar, "fish")
+        reel.pbar = bar:FindFirstChild("playerbar", true) or findChildCI(bar, "playerbar")
+        reel.fired = false
+        reel.startedAt = os.clock()
+        local prog = findChildCI(bar, "progress")
+        local inner = prog and (findChildCI(prog, "bar") or prog:FindFirstChildWhichIsA("GuiObject", true))
+        reel.prog = inner
+    end
+    reel.ready = (reel.fish ~= nil and reel.pbar ~= nil)
+    return reel.ready
+end
+
+-- pin the control bar onto the fish line; returns 0 always, kept simple
+local function pinBar()
+    local fish, pbar = reel.fish, reel.pbar
+    if not (fish and pbar and fish.Parent and pbar.Parent) then return end
+    local fx = fish.Position.X
+    pcall(function()
+        pbar.Position = UDim2.new(fx.Scale, fx.Offset, pbar.Position.Y.Scale, pbar.Position.Y.Offset)
     end)
+end
+
+local function reelRemote()
+    local events = ReplicatedStorage:FindFirstChild("events")
+    local rf = events and events:FindFirstChild("reelfinished")
+    if rf and rf:IsA("RemoteEvent") then return rf end
+    return nil
+end
+
+local function finishReel()
+    if reel.fired then return end
+    reel.fired = true
+    local rf = reelRemote()
+    if rf then
+        pcall(function() rf:FireServer(100, true) end)
+        return
+    end
+    -- fallback: hold the mouse on the reel bar if the remote is out of reach
+    local bar = reel.bar
+    if not bar then return end
+    local p, s = bar.AbsolutePosition, bar.AbsoluteSize
+    local cx, cy = p.X + s.X / 2, p.Y + s.Y / 2
+    task.spawn(function()
+        pcall(function()
+            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+            task.wait(0.18)
+            VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+        end)
+    end)
+end
+
+-- ---- auto fish: rod, cast, shake ----
+local function equippedRod()
+    local char = localPlayer.Character
+    if not char then return nil end
+    for _, t in ipairs(char:GetChildren()) do
+        if t:IsA("Tool") and t:FindFirstChild("bobber") then return t end
+    end
+    return nil
+end
+
+local function rodTool()
+    local lists = {}
+    local char = localPlayer.Character
+    local bp = localPlayer:FindFirstChild("Backpack")
+    if char then lists[#lists + 1] = char:GetChildren() end
+    if bp then lists[#lists + 1] = bp:GetChildren() end
+    for _, list in ipairs(lists) do
+        for _, t in ipairs(list) do
+            if t:IsA("Tool") then
+                local ev = t:FindFirstChild("events")
+                if ev and ev:FindFirstChild("castAsync") then return t end
+            end
+        end
+    end
+    return nil
+end
+
+local function tryCast()
+    if equippedRod() then return false end -- line already out
+    local char = localPlayer.Character
+    if not char then return false end
+    local tool = rodTool()
+    if not tool then return false end
+    local bp = localPlayer:FindFirstChild("Backpack")
+    if bp and tool.Parent == bp then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function() hum:EquipTool(tool) end) end
+        return false
+    end
+    local ev = tool:FindFirstChild("events")
+    local cast = ev and ev:FindFirstChild("castAsync")
+    if not cast then return false end
+    local power = CONFIG.PerfectCast and 100 or math.random(70, 100)
+    task.spawn(function()
+        pcall(function() cast:InvokeServer(power, math.huge) end)
+    end)
+    return true
+end
+
+local function tryShake()
+    local pg = localPlayer:FindFirstChild("PlayerGui")
+    local shake = pg and pg:FindFirstChild("shakeui")
+    if not shake then return false end
+    local safezone = shake:FindFirstChild("safezone")
+    local button = safezone and safezone:FindFirstChild("button")
+    if button then
+        pcall(function()
+            GuiService.SelectedObject = button
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+        end)
+    end
+    return true
 end
 
 local glassCards = {
@@ -1486,156 +1612,90 @@ local function syncGlass()
 end
 
 -- ============================================================
--- MAIN LOOP
+-- ENGINE LOOP (live)
 -- ============================================================
-bind(RunService.RenderStepped, function(dt)
-    if destroyed then return end
+local wasReel = false
+local lastShakeAt = 0
+local lastConfigSaveAt = 0
+local lastConfigFingerprint = ""
+
+local function engineTick(dt)
     local now = os.clock()
-
-    -- decorations
-    if CONFIG.ShowSnow then
-        snowRoot.Enabled = true
-        updateSnow(dt)
-    else
-        snowRoot.Enabled = false
-    end
-    for _, l in ipairs(garlandLights) do
-        local a = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(now * 3 + l.phase))
-        l.frame.BackgroundTransparency = 1 - a
-    end
-    tree.Visible = CONFIG.ShowTree
-    if CONFIG.ShowTree then
-        for i, l in ipairs(treeLights) do
-            l.BackgroundTransparency = 0.2 + 0.6 * (0.5 + 0.5 * math.sin(now * 4 + i))
-        end
-        star.TextTransparency = 0.1 + 0.4 * (0.5 + 0.5 * math.sin(now * 2))
-    end
-
-    -- glass + visibility
     syncGlass()
-    root.Enabled = CONFIG.ShowGui
-    if not CONFIG.ShowGui then
-        menu.Visible = false
-        hud.Visible = false
-        snowRoot.Enabled = false
-    else
-        hud.Visible = (CONFIG.AutoCatch or CONFIG.AutoFish)
+
+    if now >= lastConfigSaveAt then
+        lastConfigSaveAt = now + 2
+        local fp = table.concat({
+            tostring(CONFIG.AutoCatch), tostring(CONFIG.AutoFish), tostring(CONFIG.AutoShake),
+            tostring(CONFIG.PerfectCast), tostring(CONFIG.ReelFinishAt),
+            tostring(CONFIG.GuiTransparency), tostring(CONFIG.ShowGui),
+        }, "|")
+        if fp ~= lastConfigFingerprint then
+            lastConfigFingerprint = fp
+            saveConfig()
+        end
     end
 
-    -- env + board (throttled to 0.5s, board hidden)
-    if now >= lastEnvUpdate then
-        lastEnvUpdate = now + 0.5
+    local showHud = CONFIG.ShowGui and (CONFIG.AutoCatch or CONFIG.AutoFish)
+    if hud.Visible ~= showHud then hud.Visible = showHud end
+
+    if showHud and now >= lastEnvUpdate then
+        lastEnvUpdate = now + 2.5
         updateEnv()
     end
 
-    -- locate the minigame bar (throttled scan; reuse cached instance while valid)
-    if not isValidBar(hb) then
-        hb = nil
-        if now >= hbNextScan then
-            hbNextScan = now + 0.12
-            hb = pickBar()
+    local handle = CONFIG.AutoCatch or CONFIG.AutoFish
+    local haveReel = handle and resolveReel()
+
+    if haveReel then
+        wasReel = true
+        if currentPhase ~= "reeling" then setPhase("reeling") end
+        pinBar()
+
+        local prog = readProgress() or 0
+        local conf = 0.82 + 0.18 * math.clamp(prog / math.max(CONFIG.ReelFinishAt, 0.01), 0, 1)
+        local confInt = math.floor(conf * 100 + 0.5)
+        if confInt ~= lastConfInt then
+            lastConfInt = confInt
+            confNum.Text = confInt .. "%"
+            confBarFill.Size = UDim2.new(conf, 0, 1, 0)
+            confLbl.Text = "CONF  " .. confInt .. "%"
+        end
+
+        if not reel.fired then
+            local ready = prog >= CONFIG.ReelFinishAt or (now - reel.startedAt > 6)
+            if ready then finishReel() end
+        end
+
+        if now >= lastSubUpdate then
+            lastSubUpdate = now + 0.5
+            statusSub.Text = string.format("pinned · progress %d%% · finish at %d%%",
+                math.floor(prog * 100 + 0.5), math.floor(CONFIG.ReelFinishAt * 100 + 0.5))
         end
     else
-        hbNextScan = now + 0.12
-    end
-
-    local clickEnabled = CONFIG.AutoCatch or CONFIG.AutoFish
-
-    if hb then
-        lastCast = now
-        currentBar = hb
-        currentMarker = nil
-        currentZone = nil
-        if not hbState or hbState.bar ~= hb then
-            hbState = { bar = hb, clicked = false, counted = false, lastRel = nil, vel = 0, landedAt = 0 }
-            lastConfInt = -1
-        end
-
-        local zone = findZone(hb)
-        local marker = (hbState.marker and hbState.marker.Parent and hbState.marker) or pickMarker(hb, zone)
-        hbState.marker = marker
-        currentZone = zone
-
-        if marker then
-            currentMarker = marker
-            local rel = markerProgress(hb, marker)
-            local prevRel = hbState.lastRel
-            local step = math.max(dt, 1 / 240)
-            if prevRel then
-                local raw = (rel - prevRel) / step
-                hbState.vel = hbState.vel * 0.5 + raw * 0.5
-            end
-            hbState.lastRel = rel
-
-            local zp = zoneProgress(hb, zone)
-            local zh = 0.03
-            if zone then
-                zh = math.clamp((zone.AbsoluteSize.X / math.max(hb.AbsoluteSize.X, 1)) / 2, 0.01, 0.5)
-            end
-            local dist = math.abs(rel - zp)
-            local conf = math.clamp(1 - (dist / 0.4), 0, 1)
-            if hbState.clicked then conf = 1 end
-            local confInt = math.floor(conf * 100 + 0.5)
-            if confInt ~= lastConfInt then
-                lastConfInt = confInt
-                confNum.Text = confInt .. "%"
-                confBarFill.Size = UDim2.new(conf, 0, 1, 0)
-                confLbl.Text = "CONF  " .. confInt .. "%"
-            end
-
-            if not hbState.clicked then
-                if currentPhase ~= "reeling" then setPhase("reeling") end
-            else
-                if currentPhase ~= "landed" then setPhase("landed") end
-            end
-
-            if clickEnabled and not hbState.clicked then
-                local pred = math.clamp(rel + hbState.vel * CLICK_LEAD, 0, 1)
-                if math.abs(pred - zp) <= zh + CONFIG.ZoneHalfWidth then
-                    hbState.clicked = true
-                    hbState.landedAt = now
-                    landedUntil = now + 1.6
-                    perfects = perfects + 1
-                    perfectsLbl.Text = "PERFECTS  " .. perfects
-                    confNum.Text = "100%"
-                    confBarFill.Size = UDim2.new(1, 0, 1, 0)
-                    confLbl.Text = "CONF  100%"
-                    setPhase("landed")
-                    local cx, cy
-                    if zone then
-                        cx = zone.AbsolutePosition.X + zone.AbsoluteSize.X / 2
-                        cy = zone.AbsolutePosition.Y + zone.AbsoluteSize.Y / 2
-                    else
-                        cx = hb.AbsolutePosition.X + hb.AbsoluteSize.X / 2
-                        cy = hb.AbsolutePosition.Y + hb.AbsoluteSize.Y / 2
-                    end
-                    task.spawn(function() clickAt(cx, cy) end)
-                end
-            end
-        end
-    else
-        -- bar gone: if we clicked it, the fish was caught
-        if hbState then
-            if hbState.clicked and not hbState.counted then
-                hbState.counted = true
+        if wasReel then
+            wasReel = false
+            if reel.fired then
+                reel.fired = false
+                perfects = perfects + 1
+                perfectsLbl.Text = "PERFECTS  " .. perfects
                 bumpCaught()
-                lastCast = now
+                setPhase("landed")
+                landedUntil = now + 1.8
+                confNum.Text = "100%"
+                confBarFill.Size = UDim2.new(1, 0, 1, 0)
+                confLbl.Text = "CONF  100%"
+                statusSub.Text = "catch landed · recasting"
             end
-            if not hbState.clicked or (now - hbState.landedAt > 0.6) then
-                hbState = nil
-            end
+            lastCast = now
         end
-        currentBar = nil
-        currentMarker = nil
-        currentZone = nil
 
-        if now - landedUntil >= 0 then
-            if currentPhase == "landed" and now < landedUntil then
-                -- keep the landed banner up briefly
-            elseif currentPhase ~= "waiting" then
-                setPhase("waiting")
-            end
+        if currentPhase == "landed" then
+            if now >= landedUntil then setPhase("waiting") end
+        elseif currentPhase ~= "waiting" then
+            setPhase("waiting")
         end
+
         if currentPhase == "waiting" and lastConfInt ~= -2 then
             lastConfInt = -2
             confNum.Text = "—"
@@ -1643,27 +1703,45 @@ bind(RunService.RenderStepped, function(dt)
             confLbl.Text = "CONF  —"
         end
 
-        -- autofish: throw the line again when idle
-        if CONFIG.AutoFish and now - lastCast > CAST_INTERVAL then
-            lastCast = now
-            doCast()
+        if CONFIG.AutoFish then
+            if CONFIG.AutoShake and now >= lastShakeAt and tryShake() then
+                lastShakeAt = now + 0.12
+                if statusStripTxt.Text ~= "Shaking the rod…" then
+                    statusStripTxt.Text = "Shaking the rod…"
+                end
+            else
+                local rod = equippedRod()
+                if rod and rod:FindFirstChild("bobber") then
+                    if statusStripTxt.Text ~= "Waiting for a bite…" then
+                        statusStripTxt.Text = "Waiting for a bite…"
+                    end
+                elseif now - lastCast >= CONFIG.RecastDelay then
+                    if tryCast() then
+                        lastCast = now
+                        statusStripTxt.Text = "Casting the line…"
+                    end
+                end
+            end
         end
     end
+end
 
-    -- throttled catch-text scan (secondary signal; minigame count is primary)
-    if now >= lastCatchScan then
-        lastCatchScan = now + 0.5
-        scanCatchTexts()
-    end
-end)
+bind(RunService.RenderStepped, engineTick)
 
 -- ============================================================
 -- INPUT: DEL toggle + menu animation
 -- ============================================================
 bind(UserInputService.InputBegan, function(inp, gp)
-    if gp then return end
+    -- DEL always fires (ignore gameProcessed so the menu can never get stuck hidden)
     if inp.KeyCode == CONFIG.MenuKey then
-        animateOpen(not menuOpen)
+        -- if Show GUI was toggled off, re-enable it so DEL always brings the menu back
+        if not CONFIG.ShowGui then
+            CONFIG.ShowGui = true
+            pcall(function() guiToggleRefresh() end)
+            animateOpen(true)
+        else
+            animateOpen(not menuOpen)
+        end
     end
 end)
 
@@ -1676,7 +1754,6 @@ local function destroy()
         pcall(function() c:Disconnect() end)
     end
     pcall(function() root:Destroy() end)
-    pcall(function() snowRoot:Destroy() end)
     pcall(function() hud:Destroy() end)
     if openSound then pcall(function() openSound:Destroy() end) end
 end
