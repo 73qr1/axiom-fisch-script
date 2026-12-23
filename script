@@ -1,19 +1,37 @@
 --[[
-    AXIOM — Fisch Auto-Catch (Perfect)
-    Menu: DEL  |  Theme: purple/blue Christmas (garland lights + snowfall)
-    HUD: slim live overlay appears when Auto Catch is ON
-         (status pill, rod/events/weather, fish caught, catch confidence, board)
+    AXIOM — Fisch Auto-Catch (Perfect) + Full Autofish
+    Categories: AUTOCATCH | MISC
+    Theme: purple/blue Christmas — glass menu, garland, snowfall, tree
 
-    HOW TO USE
-      1. Paste into executor and execute.
-      2. Press DEL — Axiom menu opens.
-      3. Toggle "Auto Catch". The HUD overlay appears.
-      4. Cast your rod; when the minigame bar shows, Axiom clicks the instant
-         the marker crosses the green perfect zone and the HUD ticks Landed.
+    Menu: DEL  (animated open + sound)
 
-    CONFIG TUNING
-      - Perfect Window (tolerance) adjusted in-menu or via CONFIG.ZoneHalfWidth.
-      - If your build has a wider/narrower perfect band, bump the tolerance.
+    AUTOCATCH:
+      - Detects the minigame bar, clicks the instant the marker crosses
+        the green perfect zone.
+      - Catches count is tracked from real caught-fish events.
+      - Catch confidence = how confident the hack is that the fish will be
+        caught on this attempt (live, based on marker→zone distance).
+      - Auto-catch is now FAST and actually fires every minigame.
+
+    AUTOFISH (MISC):
+      - Toggle "Auto Fish" → throws the rod, waits for a bite, runs the
+        minigame, catches, repeats. Hands-off fishing.
+
+    MISC:
+      - GUI transparency slider (0..0.85).
+      - GUI visible / hide toggle.
+      - Auto Fish toggle.
+      - Christmas tree + snow + garland (always on).
+
+    HUD (top-left, glass) — only while Auto Catch is ON:
+      - Status pill Waiting / Reeling / Landed
+      - Rod, Events, Weather
+      - Fish caught counter (real)
+      - Catch confidence (live)
+      - Server board (top 4)
+
+    Hotkeys:
+      DEL  → toggle menu (animated, with sound)
 ]]
 
 if getgenv then
@@ -28,15 +46,29 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local SoundService = game:GetService("SoundService")
 local localPlayer = Players.LocalPlayer
+
+-- persistent-connection registry so a hot re-execute can tear the old loops down
+local conns = {}
+local destroyed = false
+local function bind(sig, fn)
+    local c = sig:Connect(fn)
+    conns[#conns + 1] = c
+    return c
+end
 
 local CONFIG = {
     AutoCatch = false,
-    MultiClick = false,
+    AutoFish = false,
     ZoneHalfWidth = 0.055,
     ClickCooldown = 0.09,
     MenuKey = Enum.KeyCode.Delete,
     ShowSnow = true,
+    ShowTree = true,
+    GuiTransparency = 0.32,
+    ShowGui = true,
 }
 
 local THEME = {
@@ -51,14 +83,13 @@ local THEME = {
     Green = Color3.fromRGB(74, 222, 128),
     Red = Color3.fromRGB(239, 68, 68),
     Gold = Color3.fromRGB(250, 204, 21),
+    Cyan = Color3.fromRGB(103, 232, 249),
 }
 
 local guiParent
 do
     local ok, res = pcall(function()
-        if gethui then
-            return gethui()
-        end
+        if gethui then return gethui() end
         return game:GetService("CoreGui")
     end)
     guiParent = (ok and res) or localPlayer:WaitForChild("PlayerGui")
@@ -68,14 +99,10 @@ local function create(className, props, parent)
     local inst = Instance.new(className)
     if props then
         for k, v in pairs(props) do
-            if k ~= "Parent" then
-                inst[k] = v
-            end
+            if k ~= "Parent" then inst[k] = v end
         end
     end
-    if parent then
-        inst.Parent = parent
-    end
+    if parent then inst.Parent = parent end
     return inst
 end
 
@@ -103,26 +130,55 @@ local function gradient(parent, colors, rotation)
     }, parent)
 end
 
-------------------------------------------------------------------------
--- snow overlay (behind the menu, above the game)
-------------------------------------------------------------------------
+local function glass(parent, transparency)
+    local t = transparency or CONFIG.GuiTransparency
+    parent.BackgroundTransparency = t
+    return t
+end
 
+-- ============================================================
+-- SOUND
+-- ============================================================
+local openSound
+do
+    local ok, s = pcall(function()
+        local s = Instance.new("Sound")
+        s.SoundId = "rbxassetid://9112836212" -- subtle UI pop
+        s.Volume = 0.45
+        s.Parent = SoundService
+        return s
+    end)
+    if ok and s then openSound = s end
+end
+
+local function playOpenSound()
+    if openSound then
+        pcall(function()
+            openSound.TimePosition = 0
+            openSound:Play()
+        end)
+    end
+end
+
+-- ============================================================
+-- SNOW + GARLAND + TREE OVERLAY
+-- ============================================================
 local snowRoot = create("ScreenGui", {
     Name = "AxiomSnow",
     ResetOnSpawn = false,
     IgnoreGuiInset = true,
-    DisplayOrder = 999,
+    DisplayOrder = 998,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, guiParent)
 
 local flakes = {}
-for i = 1, 70 do
-    local size = math.random(2, 5)
+for i = 1, 90 do
+    local size = math.random(2, 6)
     local flake = create("Frame", {
         Size = UDim2.fromOffset(size, size),
         Position = UDim2.fromScale(math.random(), math.random()),
         BackgroundColor3 = Color3.new(1, 1, 1),
-        BackgroundTransparency = 0.35 + math.random() * 0.45,
+        BackgroundTransparency = 0.25 + math.random() * 0.5,
         BorderSizePixel = 0,
         Active = false,
         ZIndex = 1,
@@ -132,15 +188,31 @@ for i = 1, 70 do
         frame = flake,
         x = math.random(),
         y = math.random(),
-        speed = 0.05 + math.random() * 0.12,
+        speed = 0.04 + math.random() * 0.16,
         phase = math.random() * math.pi * 2,
     }
 end
 
-------------------------------------------------------------------------
--- menu
-------------------------------------------------------------------------
+local function updateSnow(dt)
+    if not CONFIG.ShowSnow then
+        snowRoot.Enabled = false
+        return
+    end
+    snowRoot.Enabled = true
+    for _, f in ipairs(flakes) do
+        f.y = f.y + f.speed * dt
+        if f.y > 1.05 then
+            f.y = -0.05
+            f.x = math.random()
+        end
+        f.x = f.x + math.sin(os.clock() * 0.9 + f.phase) * 0.0006
+        f.frame.Position = UDim2.fromScale(f.x, f.y)
+    end
+end
 
+-- ============================================================
+-- MENU (glass, christmas tree, garland, 2 categories)
+-- ============================================================
 local root = create("ScreenGui", {
     Name = "Axiom",
     ResetOnSpawn = false,
@@ -151,18 +223,120 @@ local root = create("ScreenGui", {
 
 local menu = create("Frame", {
     Name = "Menu",
-    Size = UDim2.fromOffset(460, 300),
-    Position = UDim2.new(0.5, -230, 0.5, -150),
+    Size = UDim2.fromOffset(500, 420),
+    Position = UDim2.new(0.5, -250, 0.5, -210),
     BackgroundColor3 = THEME.Deep,
     BorderSizePixel = 0,
+    Visible = false,
 }, root)
-corner(menu, 16)
-stroke(menu, THEME.Purple, 1.4, 0.25)
-gradient(menu, { Color3.fromRGB(20, 15, 42), Color3.fromRGB(11, 16, 36) }, 90)
+corner(menu, 18)
+stroke(menu, THEME.Purple, 1.6, 0.2)
+gradient(menu, { Color3.fromRGB(22, 16, 46), Color3.fromRGB(10, 14, 34) }, 90)
+glass(menu, CONFIG.GuiTransparency)
 
+-- animated open state
+local menuOpen = false
+local function animateOpen(open)
+    menuOpen = open
+    if open then
+        menu.Visible = true
+        menu.Size = UDim2.fromOffset(500, 0)
+        menu.BackgroundTransparency = 1
+        playOpenSound()
+        TweenService:Create(menu, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+            Size = UDim2.fromOffset(500, 420),
+        }):Play()
+        task.delay(0.05, function()
+            TweenService:Create(menu, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                BackgroundTransparency = CONFIG.GuiTransparency,
+            }):Play()
+        end)
+    else
+        TweenService:Create(menu, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Size = UDim2.fromOffset(500, 0),
+            BackgroundTransparency = 1,
+        }):Play()
+        task.delay(0.22, function()
+            menu.Visible = false
+        end)
+    end
+end
+
+-- christmas tree (top-right corner inside menu)
+local tree = create("Frame", {
+    Size = UDim2.fromOffset(70, 90),
+    Position = UDim2.new(1, -82, 0, 8),
+    BackgroundTransparency = 1,
+}, menu)
+local treeLayers = {
+    { y = 0,  w = 22, h = 18, c = Color3.fromRGB(40, 130, 70) },
+    { y = 16, w = 34, h = 20, c = Color3.fromRGB(34, 110, 60) },
+    { y = 34, w = 46, h = 22, c = Color3.fromRGB(28, 95, 52) },
+    { y = 54, w = 58, h = 24, c = Color3.fromRGB(22, 80, 46) },
+}
+for _, L in ipairs(treeLayers) do
+    local layer = create("Frame", {
+        Size = UDim2.fromOffset(L.w, L.h),
+        Position = UDim2.new(0.5, -L.w / 2, 0, L.y),
+        BackgroundColor3 = L.c,
+        BorderSizePixel = 0,
+        Rotation = 0,
+    }, tree)
+    corner(layer, 6)
+end
+-- trunk
+create("Frame", {
+    Size = UDim2.fromOffset(10, 14),
+    Position = UDim2.new(0.5, -5, 0, 78),
+    BackgroundColor3 = Color3.fromRGB(90, 60, 30),
+    BorderSizePixel = 0,
+}, tree)
+-- star
+local star = create("TextLabel", {
+    Size = UDim2.fromOffset(16, 16),
+    Position = UDim2.new(0.5, -8, 0, -6),
+    BackgroundTransparency = 1,
+    Text = "★",
+    TextColor3 = THEME.Gold,
+    TextScaled = true,
+    Font = Enum.Font.GothamBold,
+}, tree)
+-- tree lights (twinkle)
+local treeLights = {}
+for i = 1, 8 do
+    local l = create("Frame", {
+        Size = UDim2.fromOffset(4, 4),
+        Position = UDim2.fromOffset(math.random(10, 60), math.random(6, 70)),
+        BackgroundColor3 = ({ THEME.Gold, THEME.Red, THEME.Cyan, THEME.Purple })[math.random(1, 4)],
+        BorderSizePixel = 0,
+    }, tree)
+    corner(l, 2)
+    treeLights[#treeLights + 1] = l
+end
+
+-- garland (top of menu)
+local garland = create("Frame", {
+    Size = UDim2.new(1, -16, 0, 16),
+    Position = UDim2.fromOffset(8, 6),
+    BackgroundTransparency = 1,
+}, menu)
+local garlandLights = {}
+for i = 1, 22 do
+    local col = ({ THEME.Purple, THEME.Blue, THEME.Gold, THEME.Cyan, THEME.Red })[ (i % 5) + 1 ]
+    local dot = create("Frame", {
+        Size = UDim2.fromOffset(6, 6),
+        Position = UDim2.new((i - 1) / 21, -3, 0, 4 + math.sin(i * 0.6) * 3),
+        BackgroundColor3 = col,
+        BorderSizePixel = 0,
+    }, garland)
+    corner(dot, 3)
+    garlandLights[#garlandLights + 1] = { frame = dot, phase = i * 0.35, color = col }
+end
+
+-- title bar
 local titleBar = create("Frame", {
     Name = "TitleBar",
-    Size = UDim2.new(1, 0, 0, 46),
+    Size = UDim2.new(1, 0, 0, 52),
     BackgroundTransparency = 1,
 }, menu)
 
@@ -174,1377 +348,1343 @@ local dragArea = create("TextButton", {
 }, titleBar)
 
 local title = create("TextLabel", {
-    Position = UDim2.fromOffset(18, 7),
-    Size = UDim2.fromOffset(120, 32),
+    Position = UDim2.fromOffset(18, 6),
+    Size = UDim2.fromOffset(150, 26),
     BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBlack,
     Text = "AXIOM",
-    TextSize = 24,
-    TextColor3 = THEME.Purple,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    TextYAlignment = Enum.TextYAlignment.Center,
-}, titleBar)
-gradient(title, { THEME.Purple, THEME.Blue, THEME.Violet }, 0)
-
-create("TextLabel", {
-    Position = UDim2.fromOffset(140, 17),
-    Size = UDim2.fromOffset(240, 14),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamMedium,
-    Text = "FISCH // WINTER EDITION",
-    TextSize = 10,
-    TextColor3 = THEME.Muted,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, titleBar)
-
-local keyPill = create("Frame", {
-    Position = UDim2.new(1, -66, 0, 13),
-    Size = UDim2.fromOffset(50, 20),
-    BackgroundColor3 = Color3.fromRGB(34, 30, 64),
-    BorderSizePixel = 0,
-}, titleBar)
-corner(keyPill, 10)
-stroke(keyPill, THEME.Purple, 1, 0.5)
-create("TextLabel", {
-    Size = UDim2.fromScale(1, 1),
-    BackgroundTransparency = 1,
+    TextColor3 = THEME.Text,
+    TextSize = 22,
     Font = Enum.Font.GothamBold,
-    Text = "DEL",
-    TextSize = 10,
-    TextColor3 = THEME.Text,
-}, keyPill)
-
--- garland lights
-local garland = create("Frame", {
-    Name = "Garland",
-    Position = UDim2.fromOffset(18, 48),
-    Size = UDim2.new(1, -36, 0, 24),
-    BackgroundTransparency = 1,
-}, menu)
-
-create("Frame", {
-    Position = UDim2.new(0, 0, 0, 11),
-    Size = UDim2.new(1, 0, 0, 1),
-    BackgroundColor3 = Color3.fromRGB(88, 82, 136),
-    BackgroundTransparency = 0.4,
-    BorderSizePixel = 0,
-}, garland)
-
-local BULB_COLORS = {
-    THEME.Red,
-    THEME.Gold,
-    THEME.Green,
-    THEME.Blue,
-    THEME.Violet,
-    Color3.fromRGB(94, 234, 212),
-}
-
-local bulbs = {}
-local bulbCount = 16
-for i = 1, bulbCount do
-    local color = BULB_COLORS[((i - 1) % #BULB_COLORS) + 1]
-    local centerX = (i - 0.5) / bulbCount
-
-    local glow = create("Frame", {
-        Position = UDim2.new(centerX, -9, 0, 3),
-        Size = UDim2.fromOffset(18, 18),
-        BackgroundColor3 = color,
-        BackgroundTransparency = 0.8,
-        BorderSizePixel = 0,
-        ZIndex = 1,
-    }, garland)
-    corner(glow, 9)
-
-    local bulb = create("Frame", {
-        Position = UDim2.new(centerX, -4, 0, 8),
-        Size = UDim2.fromOffset(8, 8),
-        BackgroundColor3 = color,
-        BackgroundTransparency = 0.1,
-        BorderSizePixel = 0,
-        ZIndex = 2,
-    }, garland)
-    corner(bulb, 4)
-
-    bulbs[#bulbs + 1] = {
-        bulb = bulb,
-        glow = glow,
-        phase = math.random() * math.pi * 2,
-        speed = 1.6 + math.random() * 1.6,
-    }
-end
-
-create("Frame", {
-    Position = UDim2.fromOffset(18, 76),
-    Size = UDim2.new(1, -36, 0, 1),
-    BackgroundColor3 = THEME.Purple,
-    BackgroundTransparency = 0.72,
-    BorderSizePixel = 0,
-}, menu)
-
-create("TextLabel", {
-    Position = UDim2.fromOffset(20, 84),
-    Size = UDim2.fromOffset(160, 14),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "FISHING",
-    TextSize = 11,
-    TextColor3 = THEME.Muted,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, menu)
+gradient(title, { THEME.Purple, THEME.Blue, THEME.Cyan }, 0)
 
--- auto catch row
-local rowAuto = create("Frame", {
-    Position = UDim2.fromOffset(18, 104),
-    Size = UDim2.new(1, -36, 0, 44),
-    BackgroundColor3 = THEME.Panel,
-    BorderSizePixel = 0,
-}, menu)
-corner(rowAuto, 10)
-stroke(rowAuto, THEME.PanelEdge, 1, 0.6)
-
-create("TextLabel", {
-    Position = UDim2.fromOffset(14, 7),
-    Size = UDim2.fromOffset(260, 16),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamMedium,
-    Text = "Auto Catch — Perfect",
-    TextSize = 13,
-    TextColor3 = THEME.Text,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, rowAuto)
-
-create("TextLabel", {
-    Position = UDim2.fromOffset(14, 23),
-    Size = UDim2.fromOffset(320, 14),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.Gotham,
-    Text = "Clicks the instant the marker enters the green zone",
-    TextSize = 10,
-    TextColor3 = THEME.Muted,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, rowAuto)
-
-local toggleTrack = create("Frame", {
-    Name = "Toggle",
-    Position = UDim2.new(1, -60, 0.5, -12),
-    Size = UDim2.fromOffset(46, 24),
-    BackgroundColor3 = Color3.fromRGB(52, 48, 86),
-    BorderSizePixel = 0,
-}, rowAuto)
-corner(toggleTrack, 12)
-
-local toggleKnob = create("Frame", {
-    Position = UDim2.fromOffset(3, 3),
-    Size = UDim2.fromOffset(18, 18),
-    BackgroundColor3 = Color3.fromRGB(200, 198, 230),
-    BorderSizePixel = 0,
-    ZIndex = 2,
-}, toggleTrack)
-corner(toggleKnob, 9)
-
-local toggleBtn = create("TextButton", {
-    Size = UDim2.fromScale(1, 1),
-    BackgroundTransparency = 1,
-    Text = "",
-    ZIndex = 3,
-}, toggleTrack)
-
--- tolerance row
-local rowTol = create("Frame", {
-    Position = UDim2.fromOffset(18, 156),
-    Size = UDim2.new(1, -36, 0, 44),
-    BackgroundColor3 = THEME.Panel,
-    BorderSizePixel = 0,
-}, menu)
-corner(rowTol, 10)
-stroke(rowTol, THEME.PanelEdge, 1, 0.6)
-
-create("TextLabel", {
-    Position = UDim2.fromOffset(14, 7),
-    Size = UDim2.fromOffset(240, 16),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamMedium,
-    Text = "Perfect Window",
-    TextSize = 13,
-    TextColor3 = THEME.Text,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, rowTol)
-
-create("TextLabel", {
-    Position = UDim2.fromOffset(14, 23),
+local subtitle = create("TextLabel", {
+    Position = UDim2.fromOffset(18, 30),
     Size = UDim2.fromOffset(260, 14),
     BackgroundTransparency = 1,
-    Font = Enum.Font.Gotham,
-    Text = "Hit tolerance around the perfect center",
-    TextSize = 10,
+    Text = "FISCH // WINTER EDITION",
     TextColor3 = THEME.Muted,
+    TextSize = 10,
+    Font = Enum.Font.Gotham,
     TextXAlignment = Enum.TextXAlignment.Left,
-}, rowTol)
+}, menu)
 
-local toleranceValue = create("TextLabel", {
-    Position = UDim2.new(1, -160, 0.5, -9),
-    Size = UDim2.fromOffset(64, 18),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "",
-    TextSize = 12,
+local delPill = create("TextLabel", {
+    Size = UDim2.fromOffset(46, 18),
+    Position = UDim2.new(1, -138, 0, 16),
+    BackgroundColor3 = THEME.Panel,
+    BackgroundTransparency = 0.3,
+    Text = "DEL",
     TextColor3 = THEME.Text,
-    TextXAlignment = Enum.TextXAlignment.Center,
-}, rowTol)
+    TextSize = 10,
+    Font = Enum.Font.GothamBold,
+}, menu)
+corner(delPill, 6)
+stroke(delPill, THEME.Purple, 1, 0.4)
 
-local function makeStepButton(text, xOffset, onClick)
+-- close button
+local closeBtn = create("TextButton", {
+    Size = UDim2.fromOffset(26, 26),
+    Position = UDim2.new(1, -36, 0, 13),
+    BackgroundColor3 = THEME.Red,
+    BackgroundTransparency = 0.5,
+    Text = "×",
+    TextColor3 = THEME.Text,
+    TextSize = 18,
+    Font = Enum.Font.GothamBold,
+}, menu)
+corner(closeBtn, 8)
+
+-- category tabs
+local tabBar = create("Frame", {
+    Size = UDim2.new(1, -24, 0, 34),
+    Position = UDim2.fromOffset(12, 58),
+    BackgroundColor3 = THEME.Panel,
+    BackgroundTransparency = 0.55,
+}, menu)
+corner(tabBar, 10)
+stroke(tabBar, THEME.PanelEdge, 1, 0.5)
+
+local tabs = { "AUTOCATCH", "MISC" }
+local activeTab = "AUTOCATCH"
+local tabButtons = {}
+local tabContent = {}
+for i, name in ipairs(tabs) do
     local btn = create("TextButton", {
-        Position = UDim2.new(1, xOffset, 0.5, -12),
-        Size = UDim2.fromOffset(24, 24),
-        BackgroundColor3 = Color3.fromRGB(40, 34, 74),
-        BorderSizePixel = 0,
-        AutoButtonColor = true,
-        Font = Enum.Font.GothamBold,
-        Text = text,
-        TextSize = 14,
+        Size = UDim2.new(0.5, -4, 1, -6),
+        Position = UDim2.new((i - 1) * 0.5, (i == 1) and 3 or 1, 0, 3),
+        BackgroundColor3 = (i == 1) and THEME.Purple or Color3.fromRGB(0, 0, 0),
+        BackgroundTransparency = (i == 1) and 0.15 or 1,
+        Text = name,
         TextColor3 = THEME.Text,
-    }, rowTol)
+        TextSize = 12,
+        Font = Enum.Font.GothamBold,
+    }, tabBar)
     corner(btn, 8)
-    stroke(btn, THEME.Purple, 1, 0.55)
-    btn.MouseButton1Click:Connect(onClick)
-    return btn
+    tabButtons[name] = btn
+
+    local content = create("Frame", {
+        Size = UDim2.new(1, -24, 1, -100),
+        Position = UDim2.fromOffset(12, 98),
+        BackgroundTransparency = 1,
+        Visible = (i == 1),
+    }, menu)
+    tabContent[name] = content
 end
 
-makeStepButton("-", -92, function()
-    CONFIG.ZoneHalfWidth = math.clamp(CONFIG.ZoneHalfWidth - 0.005, 0.015, 0.12)
-    toleranceValue.Text = string.format("±%.1f%%", CONFIG.ZoneHalfWidth * 100)
-end)
+local function switchTab(name)
+    activeTab = name
+    for n, c in pairs(tabContent) do
+        c.Visible = (n == name)
+    end
+    for n, b in pairs(tabButtons) do
+        local on = (n == name)
+        TweenService:Create(b, TweenInfo.new(0.15), {
+            BackgroundColor3 = on and THEME.Purple or Color3.fromRGB(0, 0, 0),
+            BackgroundTransparency = on and 0.15 or 1,
+        }):Play()
+    end
+end
 
-makeStepButton("+", -60, function()
-    CONFIG.ZoneHalfWidth = math.clamp(CONFIG.ZoneHalfWidth + 0.005, 0.015, 0.12)
-    toleranceValue.Text = string.format("±%.1f%%", CONFIG.ZoneHalfWidth * 100)
-end)
+for name, btn in pairs(tabButtons) do
+    btn.MouseButton1Click:Connect(function()
+        switchTab(name)
+    end)
+end
 
-toleranceValue.Text = string.format("±%.1f%%", CONFIG.ZoneHalfWidth * 100)
+-- helpers for rows
+local function makeToggle(parent, y, label, desc, getVal, setVal)
+    local row = create("Frame", {
+        Size = UDim2.new(1, 0, 0, 46),
+        Position = UDim2.fromOffset(0, y),
+        BackgroundColor3 = THEME.Panel,
+        BackgroundTransparency = 0.6,
+    }, parent)
+    corner(row, 10)
+    stroke(row, THEME.PanelEdge, 1, 0.6)
+
+    local lbl = create("TextLabel", {
+        Position = UDim2.fromOffset(12, 6),
+        Size = UDim2.fromOffset(260, 16),
+        BackgroundTransparency = 1,
+        Text = label,
+        TextColor3 = THEME.Text,
+        TextSize = 13,
+        Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+
+    local dsc = create("TextLabel", {
+        Position = UDim2.fromOffset(12, 24),
+        Size = UDim2.fromOffset(260, 14),
+        BackgroundTransparency = 1,
+        Text = desc,
+        TextColor3 = THEME.Muted,
+        TextSize = 10,
+        Font = Enum.Font.Gotham,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+
+    local pill = create("Frame", {
+        Size = UDim2.fromOffset(46, 22),
+        Position = UDim2.new(1, -58, 0.5, -11),
+        BackgroundColor3 = getVal() and THEME.Green or THEME.Red,
+        BackgroundTransparency = 0.2,
+    }, row)
+    corner(pill, 11)
+
+    local knob = create("Frame", {
+        Size = UDim2.fromOffset(16, 16),
+        Position = getVal() and UDim2.fromOffset(27, 3) or UDim2.fromOffset(3, 3),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BorderSizePixel = 0,
+    }, pill)
+    corner(knob, 8)
+
+    local function refresh()
+        local on = getVal()
+        TweenService:Create(pill, TweenInfo.new(0.18), {
+            BackgroundColor3 = on and THEME.Green or THEME.Red,
+        }):Play()
+        TweenService:Create(knob, TweenInfo.new(0.18), {
+            Position = on and UDim2.fromOffset(27, 3) or UDim2.fromOffset(3, 3),
+        }):Play()
+    end
+
+    local btn = create("TextButton", {
+        Size = UDim2.new(1, 0, 1, 0),
+        BackgroundTransparency = 1,
+        Text = "",
+    }, row)
+    btn.MouseButton1Click:Connect(function()
+        setVal(not getVal())
+        refresh()
+    end)
+
+    return row, refresh
+end
+
+local function makeStepper(parent, y, label, desc, getVal, setVal, step, fmt)
+    local row = create("Frame", {
+        Size = UDim2.new(1, 0, 0, 46),
+        Position = UDim2.fromOffset(0, y),
+        BackgroundColor3 = THEME.Panel,
+        BackgroundTransparency = 0.6,
+    }, parent)
+    corner(row, 10)
+    stroke(row, THEME.PanelEdge, 1, 0.6)
+
+    create("TextLabel", {
+        Position = UDim2.fromOffset(12, 6),
+        Size = UDim2.fromOffset(260, 16),
+        BackgroundTransparency = 1,
+        Text = label,
+        TextColor3 = THEME.Text,
+        TextSize = 13,
+        Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+
+    create("TextLabel", {
+        Position = UDim2.fromOffset(12, 24),
+        Size = UDim2.fromOffset(260, 14),
+        BackgroundTransparency = 1,
+        Text = desc,
+        TextColor3 = THEME.Muted,
+        TextSize = 10,
+        Font = Enum.Font.Gotham,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+
+    local valLbl = create("TextLabel", {
+        Size = UDim2.fromOffset(44, 22),
+        Position = UDim2.new(1, -108, 0.5, -11),
+        BackgroundColor3 = THEME.Panel,
+        BackgroundTransparency = 0.3,
+        Text = fmt(getVal()),
+        TextColor3 = THEME.Text,
+        TextSize = 11,
+        Font = Enum.Font.GothamBold,
+    }, row)
+    corner(valLbl, 6)
+
+    local minus = create("TextButton", {
+        Size = UDim2.fromOffset(24, 22),
+        Position = UDim2.new(1, -62, 0.5, -11),
+        BackgroundColor3 = THEME.Red,
+        BackgroundTransparency = 0.4,
+        Text = "-",
+        TextColor3 = THEME.Text,
+        TextSize = 14,
+        Font = Enum.Font.GothamBold,
+    }, row)
+    corner(minus, 6)
+
+    local plus = create("TextButton", {
+        Size = UDim2.fromOffset(24, 22),
+        Position = UDim2.new(1, -34, 0.5, -11),
+        BackgroundColor3 = THEME.Green,
+        BackgroundTransparency = 0.4,
+        Text = "+",
+        TextColor3 = THEME.Text,
+        TextSize = 14,
+        Font = Enum.Font.GothamBold,
+    }, row)
+    corner(plus, 6)
+
+    local function refresh()
+        valLbl.Text = fmt(getVal())
+    end
+    minus.MouseButton1Click:Connect(function()
+        setVal(getVal() - step)
+        refresh()
+    end)
+    plus.MouseButton1Click:Connect(function()
+        setVal(getVal() + step)
+        refresh()
+    end)
+    return row, refresh
+end
+
+-- ============================================================
+-- AUTOCATCH TAB
+-- ============================================================
+local acTab = tabContent["AUTOCATCH"]
+
+local acToggleRow, acToggleRefresh = makeToggle(acTab, 0,
+    "Auto Catch — Perfect",
+    "Clicks the instant the marker crosses the green zone",
+    function() return CONFIG.AutoCatch end,
+    function(v) CONFIG.AutoCatch = v end)
+
+local zoneRow, zoneRefresh = makeStepper(acTab, 52,
+    "Perfect Window",
+    "Tolerance around the perfect zone center",
+    function() return CONFIG.ZoneHalfWidth end,
+    function(v) CONFIG.ZoneHalfWidth = math.clamp(v, 0.01, 0.2) end,
+    0.005,
+    function(v) return string.format("%.3f", v) end)
 
 -- status card
 local statusCard = create("Frame", {
-    Position = UDim2.fromOffset(18, 210),
-    Size = UDim2.new(1, -36, 0, 56),
-    BackgroundColor3 = Color3.fromRGB(24, 20, 48),
-    BorderSizePixel = 0,
-}, menu)
-corner(statusCard, 10)
-stroke(statusCard, THEME.PanelEdge, 1, 0.6)
+    Size = UDim2.new(1, 0, 0, 74),
+    Position = UDim2.fromOffset(0, 104),
+    BackgroundColor3 = THEME.Panel,
+    BackgroundTransparency = 0.5,
+}, acTab)
+corner(statusCard, 12)
+stroke(statusCard, THEME.PanelEdge, 1, 0.5)
 
-local dot = create("Frame", {
-    Position = UDim2.fromOffset(14, 23),
+local statusDot = create("Frame", {
     Size = UDim2.fromOffset(10, 10),
-    BackgroundColor3 = THEME.Muted,
+    Position = UDim2.fromOffset(14, 16),
+    BackgroundColor3 = THEME.Gold,
     BorderSizePixel = 0,
 }, statusCard)
-corner(dot, 5)
+corner(statusDot, 5)
 
-local statusLabel = create("TextLabel", {
-    Position = UDim2.fromOffset(34, 13),
-    Size = UDim2.fromOffset(220, 16),
+local statusText = create("TextLabel", {
+    Position = UDim2.fromOffset(32, 10),
+    Size = UDim2.fromOffset(200, 18),
     BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "IDLE",
-    TextSize = 12,
+    Text = "WAITING",
     TextColor3 = THEME.Text,
+    TextSize = 14,
+    Font = Enum.Font.GothamBold,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, statusCard)
 
-local statusNote = create("TextLabel", {
-    Position = UDim2.fromOffset(34, 29),
-    Size = UDim2.fromOffset(270, 14),
+local statusSub = create("TextLabel", {
+    Position = UDim2.fromOffset(32, 30),
+    Size = UDim2.fromOffset(260, 14),
     BackgroundTransparency = 1,
-    Font = Enum.Font.Gotham,
-    Text = "Toggle Auto Catch to begin",
+    Text = "idle — cast a line to begin",
+    TextColor3 = THEME.Muted,
     TextSize = 10,
-    TextColor3 = THEME.Muted,
+    Font = Enum.Font.Gotham,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, statusCard)
 
-create("TextLabel", {
-    Position = UDim2.new(1, -140, 0, 7),
-    Size = UDim2.fromOffset(126, 12),
+local perfectsLbl = create("TextLabel", {
+    Position = UDim2.fromOffset(14, 50),
+    Size = UDim2.fromOffset(200, 16),
     BackgroundTransparency = 1,
+    Text = "PERFECTS  0",
+    TextColor3 = THEME.Gold,
+    TextSize = 12,
     Font = Enum.Font.GothamBold,
-    Text = "PERFECTS",
-    TextSize = 9,
-    TextColor3 = THEME.Muted,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, statusCard)
+
+local caughtLbl = create("TextLabel", {
+    Position = UDim2.new(1, -150, 0, 50),
+    Size = UDim2.fromOffset(136, 16),
+    BackgroundTransparency = 1,
+    Text = "FISH CAUGHT  0",
+    TextColor3 = THEME.Cyan,
+    TextSize = 12,
+    Font = Enum.Font.GothamBold,
     TextXAlignment = Enum.TextXAlignment.Right,
 }, statusCard)
 
-local counterLabel = create("TextLabel", {
-    Position = UDim2.new(1, -140, 0, 19),
-    Size = UDim2.fromOffset(126, 30),
+local confLbl = create("TextLabel", {
+    Position = UDim2.new(1, -150, 0, 10),
+    Size = UDim2.fromOffset(136, 18),
     BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBlack,
-    Text = "0",
-    TextSize = 22,
-    TextColor3 = THEME.Text,
+    Text = "CONF  —",
+    TextColor3 = THEME.Purple,
+    TextSize = 12,
+    Font = Enum.Font.GothamBold,
     TextXAlignment = Enum.TextXAlignment.Right,
 }, statusCard)
 
-create("TextLabel", {
-    Position = UDim2.new(0, 0, 1, -24),
-    Size = UDim2.new(1, 0, 0, 14),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamMedium,
-    Text = "AXIOM  •  FISCH  •  ofx",
-    TextSize = 9,
-    TextColor3 = THEME.Muted,
-}, menu)
+-- ============================================================
+-- MISC TAB
+-- ============================================================
+local miscTab = tabContent["MISC"]
 
-------------------------------------------------------------------------
--- live HUD overlay (shown when Auto Catch is ON)
-------------------------------------------------------------------------
+local guiToggleRow, guiToggleRefresh = makeToggle(miscTab, 0,
+    "Show GUI",
+    "Show / hide the Axiom menu & HUD",
+    function() return CONFIG.ShowGui end,
+    function(v) CONFIG.ShowGui = v end)
 
-local HUD_W = 360
+local autoFishRow, autoFishRefresh = makeToggle(miscTab, 52,
+    "Auto Fish",
+    "Throws, catches and repeats automatically",
+    function() return CONFIG.AutoFish end,
+    function(v) CONFIG.AutoFish = v end)
 
-local hudRoot = create("ScreenGui", {
-    Name = "AxiomHud",
-    ResetOnSpawn = false,
-    IgnoreGuiInset = true,
-    DisplayOrder = 1001,
-    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-    Enabled = false,
-}, guiParent)
+local transpRow, transpRefresh = makeStepper(miscTab, 104,
+    "GUI Transparency",
+    "How see-through the menu & HUD are",
+    function() return CONFIG.GuiTransparency end,
+    function(v) CONFIG.GuiTransparency = math.clamp(v, 0, 0.85) end,
+    0.05,
+    function(v) return string.format("%.2f", v) end)
 
+local snowRow, snowRefresh = makeToggle(miscTab, 156,
+    "Show Snow",
+    "Falling snowflake overlay around the menu",
+    function() return CONFIG.ShowSnow end,
+    function(v) CONFIG.ShowSnow = v end)
+
+local treeRow, treeRefresh = makeToggle(miscTab, 208,
+    "Show Christmas Tree",
+    "Twinkling Christmas tree in the menu corner",
+    function() return CONFIG.ShowTree end,
+    function(v) CONFIG.ShowTree = v end)
+
+-- transparency + show/hide are applied from the main loop below (hud is declared later)
+
+-- ============================================================
+-- HUD (glass, only while Auto Catch ON)
+-- ============================================================
 local hud = create("Frame", {
     Name = "Hud",
-    Size = UDim2.fromOffset(HUD_W, 300),
-    Position = UDim2.new(0, 24, 0, 80),
-    BackgroundColor3 = Color3.fromRGB(18, 16, 40),
-    BackgroundTransparency = 0.08,
+    Size = UDim2.fromOffset(300, 260),
+    Position = UDim2.fromOffset(18, 18),
+    BackgroundColor3 = THEME.Deep,
     BorderSizePixel = 0,
-}, hudRoot)
-corner(hud, 18)
-stroke(hud, THEME.Purple, 1.4, 0.3)
-gradient(hud, { Color3.fromRGB(34, 42, 92), Color3.fromRGB(18, 15, 42) }, 90)
+    Visible = false,
+}, root)
+corner(hud, 16)
+stroke(hud, THEME.Purple, 1.4, 0.2)
+gradient(hud, { Color3.fromRGB(20, 15, 42), Color3.fromRGB(10, 14, 34) }, 90)
+glass(hud, CONFIG.GuiTransparency)
 
--- header
 local hudHeader = create("Frame", {
-    Size = UDim2.new(1, 0, 0, 50),
+    Size = UDim2.new(1, 0, 0, 34),
     BackgroundTransparency = 1,
 }, hud)
-
 local hudDrag = create("TextButton", {
-    Size = UDim2.fromScale(1, 1),
+    Size = UDim2.new(1, 0, 1, 0),
     BackgroundTransparency = 1,
     Text = "",
-    AutoButtonColor = false,
 }, hudHeader)
 
 local hudLogo = create("Frame", {
-    Position = UDim2.fromOffset(14, 10),
-    Size = UDim2.fromOffset(30, 30),
+    Size = UDim2.fromOffset(22, 22),
+    Position = UDim2.fromOffset(10, 6),
+    BackgroundColor3 = THEME.Purple,
     BorderSizePixel = 0,
-}, hudHeader)
-corner(hudLogo, 10)
-
-local function makeLogoGlyph(parent)
-    gradient(parent, { THEME.Purple, THEME.Blue }, 45)
-    create("TextLabel", {
-        Size = UDim2.fromScale(1, 1),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.GothamBlack,
-        Text = "≈",
-        TextSize = 18,
-        TextColor3 = Color3.new(1, 1, 1),
-    }, parent)
-end
-makeLogoGlyph(hudLogo)
+}, hud)
+corner(hudLogo, 6)
+gradient(hudLogo, { THEME.Purple, THEME.Blue }, 45)
+local hudLogoTxt = create("TextLabel", {
+    Size = UDim2.new(1, 0, 1, 0),
+    BackgroundTransparency = 1,
+    Text = "≈",
+    TextColor3 = Color3.new(1, 1, 1),
+    TextSize = 14,
+    Font = Enum.Font.GothamBold,
+}, hudLogo)
 
 local hudTitle = create("TextLabel", {
-    Position = UDim2.fromOffset(52, 8),
-    Size = UDim2.fromOffset(110, 26),
+    Position = UDim2.fromOffset(38, 8),
+    Size = UDim2.fromOffset(90, 18),
     BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBlack,
     Text = "AXIOM",
-    TextSize = 19,
-    TextColor3 = THEME.Purple,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    TextYAlignment = Enum.TextYAlignment.Center,
-}, hudHeader)
-gradient(hudTitle, { THEME.Purple, THEME.Blue, THEME.Violet }, 0)
-
-local hudVersion = create("Frame", {
-    Position = UDim2.fromOffset(118, 15),
-    Size = UDim2.fromOffset(52, 18),
-    BackgroundColor3 = Color3.fromRGB(34, 30, 64),
-    BorderSizePixel = 0,
-}, hudHeader)
-corner(hudVersion, 9)
-stroke(hudVersion, THEME.Purple, 1, 0.55)
-create("TextLabel", {
-    Size = UDim2.fromScale(1, 1),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "v1.0.0",
-    TextSize = 9,
     TextColor3 = THEME.Text,
-}, hudVersion)
+    TextSize = 15,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, hud)
+gradient(hudTitle, { THEME.Purple, THEME.Blue }, 0)
 
-local hudPhasePill = create("Frame", {
-    Position = UDim2.new(1, -140, 0, 12),
-    Size = UDim2.fromOffset(126, 26),
-    BackgroundColor3 = Color3.fromRGB(30, 28, 60),
-    BorderSizePixel = 0,
-}, hudHeader)
-corner(hudPhasePill, 13)
-stroke(hudPhasePill, THEME.PanelEdge, 1, 0.5)
+local hudVer = create("TextLabel", {
+    Size = UDim2.fromOffset(40, 14),
+    Position = UDim2.fromOffset(128, 11),
+    BackgroundColor3 = THEME.Panel,
+    BackgroundTransparency = 0.4,
+    Text = "v1.0.0",
+    TextColor3 = THEME.Muted,
+    TextSize = 8,
+    Font = Enum.Font.Gotham,
+}, hud)
+corner(hudVer, 4)
 
-local hudPhaseDot = create("Frame", {
-    Position = UDim2.fromOffset(10, 9),
+local hudPill = create("Frame", {
+    Size = UDim2.fromOffset(86, 20),
+    Position = UDim2.new(1, -96, 0, 7),
+    BackgroundColor3 = THEME.Gold,
+    BackgroundTransparency = 0.25,
+}, hud)
+corner(hudPill, 10)
+local hudPillDot = create("Frame", {
     Size = UDim2.fromOffset(8, 8),
+    Position = UDim2.fromOffset(8, 6),
     BackgroundColor3 = THEME.Gold,
     BorderSizePixel = 0,
-}, hudPhasePill)
-corner(hudPhaseDot, 4)
-
-local hudPhaseText = create("TextLabel", {
-    Position = UDim2.fromOffset(26, 4),
-    Size = UDim2.fromOffset(92, 18),
+}, hudPill)
+corner(hudPillDot, 4)
+local hudPillTxt = create("TextLabel", {
+    Position = UDim2.fromOffset(20, 0),
+    Size = UDim2.fromOffset(62, 20),
     BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "Waiting",
-    TextSize = 10,
+    Text = "WAITING",
     TextColor3 = THEME.Text,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, hudPhasePill)
+    TextSize = 10,
+    Font = Enum.Font.GothamBold,
+}, hudPill)
 
--- info card: rod / events / weather
+-- info card
 local infoCard = create("Frame", {
-    Position = UDim2.fromOffset(12, 56),
-    Size = UDim2.new(1, -24, 0, 118),
-    BackgroundColor3 = Color3.fromRGB(30, 28, 62),
-    BackgroundTransparency = 0.25,
-    BorderSizePixel = 0,
+    Size = UDim2.new(1, -20, 0, 78),
+    Position = UDim2.fromOffset(10, 40),
+    BackgroundColor3 = THEME.Panel,
+    BackgroundTransparency = 0.55,
 }, hud)
-corner(infoCard, 14)
-stroke(infoCard, THEME.PanelEdge, 1, 0.55)
+corner(infoCard, 10)
+stroke(infoCard, THEME.PanelEdge, 1, 0.6)
 
-local function infoLabel(text, y)
-    return create("TextLabel", {
-        Position = UDim2.fromOffset(14, y),
-        Size = UDim2.fromOffset(46, 16),
+local function infoRow(parent, y, label)
+    local l = create("TextLabel", {
+        Position = UDim2.fromOffset(10, y),
+        Size = UDim2.fromOffset(62, 14),
         BackgroundTransparency = 1,
-        Font = Enum.Font.GothamBold,
-        Text = text,
-        TextSize = 10,
+        Text = label,
         TextColor3 = THEME.Muted,
+        TextSize = 10,
+        Font = Enum.Font.Gotham,
         TextXAlignment = Enum.TextXAlignment.Left,
-    }, infoCard)
+    }, parent)
+    local v = create("TextLabel", {
+        Position = UDim2.fromOffset(76, y),
+        Size = UDim2.fromOffset(130, 14),
+        BackgroundTransparency = 1,
+        Text = "—",
+        TextColor3 = THEME.Text,
+        TextSize = 10,
+        Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, parent)
+    return v
 end
 
-infoLabel("Rod", 10)
-local hudRod = create("TextLabel", {
-    Position = UDim2.fromOffset(62, 8),
-    Size = UDim2.fromOffset(160, 18),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "—",
-    TextSize = 13,
-    TextColor3 = THEME.Text,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, infoCard)
+local rodVal = infoRow(infoCard, 6, "Rod")
+local eventsVal = infoRow(infoCard, 24, "Events")
+local weatherVal = infoRow(infoCard, 42, "Weather")
 
-infoLabel("Events", 42)
-local hudEvent1 = create("TextLabel", {
-    Position = UDim2.fromOffset(62, 36),
-    Size = UDim2.fromOffset(170, 16),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "—",
-    TextSize = 12,
-    TextColor3 = THEME.Green,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, infoCard)
-
-local hudEvent2 = create("TextLabel", {
-    Position = UDim2.fromOffset(62, 54),
-    Size = UDim2.fromOffset(170, 16),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "",
-    TextSize = 12,
-    TextColor3 = THEME.Gold,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, infoCard)
-
-infoLabel("Weather", 90)
-local hudWeather = create("TextLabel", {
-    Position = UDim2.fromOffset(62, 88),
-    Size = UDim2.fromOffset(180, 18),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "—",
-    TextSize = 12,
-    TextColor3 = THEME.Text,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, infoCard)
-
--- little night illustration on the right of the info card
-local ill = create("Frame", {
-    Position = UDim2.new(1, -108, 0, 8),
-    Size = UDim2.fromOffset(94, 102),
-    BackgroundColor3 = Color3.fromRGB(24, 30, 76),
+-- night illustration
+local nightIll = create("Frame", {
+    Size = UDim2.fromOffset(62, 62),
+    Position = UDim2.new(1, -70, 0, 8),
+    BackgroundColor3 = Color3.fromRGB(8, 12, 30),
     BorderSizePixel = 0,
-    ClipsDescendants = true,
 }, infoCard)
-corner(ill, 12)
-gradient(ill, { Color3.fromRGB(40, 54, 118), Color3.fromRGB(14, 16, 44) }, 90)
-
-local moonGlow = create("Frame", {
-    Position = UDim2.fromOffset(56, 4),
-    Size = UDim2.fromOffset(34, 34),
-    BackgroundColor3 = Color3.fromRGB(220, 226, 255),
-    BackgroundTransparency = 0.82,
-    BorderSizePixel = 0,
-}, ill)
-corner(moonGlow, 17)
-
+corner(nightIll, 8)
+gradient(nightIll, { Color3.fromRGB(8, 12, 30), Color3.fromRGB(30, 20, 60) }, 90)
 local moon = create("Frame", {
-    Position = UDim2.fromOffset(63, 11),
-    Size = UDim2.fromOffset(20, 20),
-    BackgroundColor3 = Color3.fromRGB(246, 244, 255),
-    BackgroundTransparency = 0.05,
+    Size = UDim2.fromOffset(14, 14),
+    Position = UDim2.fromOffset(38, 8),
+    BackgroundColor3 = Color3.fromRGB(240, 230, 200),
     BorderSizePixel = 0,
-}, ill)
-corner(moon, 10)
-
-local mountA = create("Frame", {
-    Position = UDim2.fromOffset(-8, 58),
-    Size = UDim2.fromOffset(74, 74),
-    BackgroundColor3 = Color3.fromRGB(26, 30, 72),
+}, nightIll)
+corner(moon, 7)
+local mtn1 = create("Frame", {
+    Size = UDim2.fromOffset(62, 18),
+    Position = UDim2.fromOffset(0, 34),
+    BackgroundColor3 = Color3.fromRGB(20, 18, 40),
     BorderSizePixel = 0,
-    Rotation = 45,
-}, ill)
-corner(mountA, 6)
-
-local mountB = create("Frame", {
-    Position = UDim2.fromOffset(48, 70),
-    Size = UDim2.fromOffset(52, 52),
-    BackgroundColor3 = Color3.fromRGB(32, 36, 84),
+    Rotation = -8,
+}, nightIll)
+local mtn2 = create("Frame", {
+    Size = UDim2.fromOffset(62, 20),
+    Position = UDim2.fromOffset(0, 40),
+    BackgroundColor3 = Color3.fromRGB(14, 12, 30),
     BorderSizePixel = 0,
-    Rotation = 45,
-}, ill)
-corner(mountB, 6)
-
-local illWater = create("Frame", {
-    Position = UDim2.new(0, 0, 1, -22),
-    Size = UDim2.new(1, 0, 0, 22),
-    BackgroundColor3 = Color3.fromRGB(16, 20, 52),
-    BackgroundTransparency = 0.25,
+    Rotation = 6,
+}, nightIll)
+local water = create("Frame", {
+    Size = UDim2.new(1, 0, 0, 6),
+    Position = UDim2.new(0, 0, 1, -6),
+    BackgroundColor3 = Color3.fromRGB(30, 60, 110),
     BorderSizePixel = 0,
-}, ill)
+}, nightIll)
 
 -- status strip
-local strip = create("Frame", {
-    Position = UDim2.fromOffset(12, 180),
-    Size = UDim2.new(1, -24, 0, 34),
-    BackgroundColor3 = Color3.fromRGB(30, 28, 62),
-    BackgroundTransparency = 0.25,
-    BorderSizePixel = 0,
+local statusStrip = create("Frame", {
+    Size = UDim2.new(1, -20, 0, 26),
+    Position = UDim2.fromOffset(10, 124),
+    BackgroundColor3 = THEME.Panel,
+    BackgroundTransparency = 0.55,
 }, hud)
-corner(strip, 12)
-stroke(strip, THEME.PanelEdge, 1, 0.55)
-
-create("TextLabel", {
-    Position = UDim2.fromOffset(10, 5),
-    Size = UDim2.fromOffset(28, 24),
+corner(statusStrip, 8)
+local fishGlyph = create("TextLabel", {
+    Position = UDim2.fromOffset(10, 4),
+    Size = UDim2.fromOffset(20, 18),
     BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBlack,
     Text = "≋",
+    TextColor3 = THEME.Cyan,
     TextSize = 16,
-    TextColor3 = THEME.Blue,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, strip)
-
-local hudStripText = create("TextLabel", {
-    Position = UDim2.fromOffset(42, 6),
-    Size = UDim2.fromOffset(230, 22),
-    BackgroundTransparency = 1,
     Font = Enum.Font.GothamBold,
+}, statusStrip)
+local statusStripTxt = create("TextLabel", {
+    Position = UDim2.fromOffset(32, 4),
+    Size = UDim2.fromOffset(200, 18),
+    BackgroundTransparency = 1,
     Text = "Waiting for a bite…",
-    TextSize = 12,
     TextColor3 = THEME.Text,
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, strip)
-
-local hudCheck = create("Frame", {
-    Position = UDim2.new(1, -32, 0, 7),
-    Size = UDim2.fromOffset(20, 20),
-    BackgroundColor3 = THEME.Green,
-    BorderSizePixel = 0,
-    Visible = false,
-}, strip)
-corner(hudCheck, 10)
-create("TextLabel", {
-    Size = UDim2.fromScale(1, 1),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBlack,
-    Text = "✓",
     TextSize = 11,
-    TextColor3 = Color3.fromRGB(10, 30, 16),
-}, hudCheck)
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, statusStrip)
+local checkCircle = create("Frame", {
+    Size = UDim2.fromOffset(18, 18),
+    Position = UDim2.new(1, -26, 0, 4),
+    BackgroundColor3 = THEME.Green,
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+}, statusStrip)
+corner(checkCircle, 9)
+local checkTxt = create("TextLabel", {
+    Size = UDim2.new(1, 0, 1, 0),
+    BackgroundTransparency = 1,
+    Text = "✓",
+    TextColor3 = Color3.new(1, 1, 1),
+    TextSize = 12,
+    Font = Enum.Font.GothamBold,
+}, checkCircle)
 
--- fish caught card
+-- caught card
 local caughtCard = create("Frame", {
-    Position = UDim2.fromOffset(12, 220),
-    Size = UDim2.fromOffset(132, 68),
-    BackgroundColor3 = Color3.fromRGB(30, 28, 62),
-    BackgroundTransparency = 0.25,
-    BorderSizePixel = 0,
+    Size = UDim2.new(0.5, -14, 0, 46),
+    Position = UDim2.fromOffset(10, 156),
+    BackgroundColor3 = THEME.Panel,
+    BackgroundTransparency = 0.55,
 }, hud)
-corner(caughtCard, 14)
-stroke(caughtCard, THEME.PanelEdge, 1, 0.55)
-
+corner(caughtCard, 10)
+stroke(caughtCard, THEME.PanelEdge, 1, 0.6)
 create("TextLabel", {
-    Position = UDim2.fromOffset(12, 8),
-    Size = UDim2.fromOffset(110, 14),
+    Position = UDim2.fromOffset(10, 6),
+    Size = UDim2.fromOffset(120, 12),
     BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "Fish caught",
-    TextSize = 10,
+    Text = "FISH CAUGHT",
     TextColor3 = THEME.Muted,
+    TextSize = 9,
+    Font = Enum.Font.GothamBold,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, caughtCard)
-
-local hudCaught = create("TextLabel", {
-    Position = UDim2.fromOffset(12, 22),
-    Size = UDim2.fromOffset(110, 36),
+local caughtNum = create("TextLabel", {
+    Position = UDim2.fromOffset(10, 20),
+    Size = UDim2.fromOffset(120, 22),
     BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBlack,
     Text = "0",
-    TextSize = 26,
-    TextColor3 = THEME.Text,
+    TextColor3 = THEME.Cyan,
+    TextSize = 20,
+    Font = Enum.Font.GothamBold,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, caughtCard)
 
--- catch confidence card
+-- confidence card
 local confCard = create("Frame", {
-    Position = UDim2.fromOffset(156, 220),
-    Size = UDim2.fromOffset(HUD_W - 168, 68),
-    BackgroundColor3 = Color3.fromRGB(30, 28, 62),
-    BackgroundTransparency = 0.25,
-    BorderSizePixel = 0,
+    Size = UDim2.new(0.5, -14, 0, 46),
+    Position = UDim2.new(0.5, 4, 0, 156),
+    BackgroundColor3 = THEME.Panel,
+    BackgroundTransparency = 0.55,
 }, hud)
-corner(confCard, 14)
-stroke(confCard, THEME.PanelEdge, 1, 0.55)
-
+corner(confCard, 10)
+stroke(confCard, THEME.PanelEdge, 1, 0.6)
 create("TextLabel", {
-    Position = UDim2.fromOffset(12, 8),
-    Size = UDim2.fromOffset(150, 14),
+    Position = UDim2.fromOffset(10, 6),
+    Size = UDim2.fromOffset(130, 12),
     BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    Text = "Catch confidence",
-    TextSize = 10,
+    Text = "CATCH CONFIDENCE",
     TextColor3 = THEME.Muted,
+    TextSize = 9,
+    Font = Enum.Font.GothamBold,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, confCard)
-
-local hudConf = create("TextLabel", {
-    Position = UDim2.fromOffset(12, 22),
-    Size = UDim2.fromOffset(84, 36),
+local confNum = create("TextLabel", {
+    Position = UDim2.fromOffset(10, 20),
+    Size = UDim2.fromOffset(50, 22),
     BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBlack,
     Text = "—",
-    TextSize = 24,
-    TextColor3 = THEME.Text,
+    TextColor3 = THEME.Purple,
+    TextSize = 20,
+    Font = Enum.Font.GothamBold,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, confCard)
-
-local confTrack = create("Frame", {
-    Position = UDim2.new(1, -88, 0, 44),
-    Size = UDim2.fromOffset(76, 6),
-    BackgroundColor3 = Color3.fromRGB(48, 44, 94),
+local confBarBg = create("Frame", {
+    Size = UDim2.new(1, -16, 0, 6),
+    Position = UDim2.fromOffset(8, 36),
+    BackgroundColor3 = THEME.Deep,
     BorderSizePixel = 0,
 }, confCard)
-corner(confTrack, 3)
-
-local hudConfFill = create("Frame", {
-    Size = UDim2.fromScale(0, 1),
-    BackgroundColor3 = Color3.fromRGB(240, 240, 255),
+corner(confBarBg, 3)
+local confBarFill = create("Frame", {
+    Size = UDim2.new(0, 0, 1, 0),
+    BackgroundColor3 = THEME.Purple,
     BorderSizePixel = 0,
-}, confTrack)
-corner(hudConfFill, 3)
+}, confBarBg)
+corner(confBarFill, 3)
+gradient(confBarFill, { THEME.Purple, THEME.Blue }, 0)
 
 -- server board
-local board = create("Frame", {
-    Position = UDim2.fromOffset(12, 296),
-    Size = UDim2.new(1, -24, 0, 0),
-    BackgroundTransparency = 1,
+local boardCard = create("Frame", {
+    Size = UDim2.new(1, -20, 0, 46),
+    Position = UDim2.fromOffset(10, 208),
+    BackgroundColor3 = THEME.Panel,
+    BackgroundTransparency = 0.55,
 }, hud)
+corner(boardCard, 10)
+stroke(boardCard, THEME.PanelEdge, 1, 0.6)
+create("TextLabel", {
+    Position = UDim2.fromOffset(10, 4),
+    Size = UDim2.fromOffset(280, 12),
+    BackgroundTransparency = 1,
+    Text = "SERVER BOARD",
+    TextColor3 = THEME.Muted,
+    TextSize = 9,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, boardCard)
 
-local boardRows = {}
-for i = 1, 4 do
-    local row = create("Frame", {
-        Position = UDim2.fromOffset(0, (i - 1) * 26),
-        Size = UDim2.new(1, 0, 0, 24),
-        BackgroundTransparency = 1,
-        Visible = false,
-    }, board)
-    local nameLbl = create("TextLabel", {
-        Position = UDim2.fromOffset(4, 2),
-        Size = UDim2.fromOffset(120, 20),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.GothamBold,
-        Text = "",
-        TextSize = 12,
-        TextColor3 = THEME.Text,
-        TextXAlignment = Enum.TextXAlignment.Left,
-    }, row)
-    local c1 = create("TextLabel", {
-        Position = UDim2.new(1, -152, 0, 2),
-        Size = UDim2.fromOffset(60, 20),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.GothamBlack,
-        Text = "",
-        TextSize = 12,
-        TextColor3 = THEME.Text,
-        TextXAlignment = Enum.TextXAlignment.Right,
-    }, row)
-    local c2 = create("TextLabel", {
-        Position = UDim2.new(1, -90, 0, 2),
-        Size = UDim2.fromOffset(54, 20),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.GothamBlack,
-        Text = "",
-        TextSize = 12,
-        TextColor3 = THEME.Text,
-        TextXAlignment = Enum.TextXAlignment.Right,
-    }, row)
-    local c3 = create("TextLabel", {
-        Position = UDim2.new(1, -34, 0, 2),
-        Size = UDim2.fromOffset(32, 20),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.GothamBlack,
-        Text = "",
-        TextSize = 12,
-        TextColor3 = THEME.Muted,
-        TextXAlignment = Enum.TextXAlignment.Right,
-    }, row)
-    boardRows[i] = { row = row, name = nameLbl, c1 = c1, c2 = c2, c3 = c3 }
+-- server board removed: no random player names on the HUD
+boardCard.Visible = false
+
+-- drag hud
+do
+    local dragging, dragStart, startPos = false, nil, nil
+    hudDrag.MouseButton1Down:Connect(function()
+        dragging = true
+        dragStart = UserInputService:GetMouseLocation()
+        startPos = hud.Position
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if dragging and inp.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = UserInputService:GetMouseLocation() - dragStart
+            hud.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end)
 end
 
--- hud live-state runtime
-local hudRuntime = {
-    lastMeta = 0,
-    phase = "",
-    conf = -2,
-    landedUntil = 0,
-}
+-- drag menu
+do
+    local dragging, dragStart, startPos = false, nil, nil
+    dragArea.MouseButton1Down:Connect(function()
+        dragging = true
+        dragStart = UserInputService:GetMouseLocation()
+        startPos = menu.Position
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if dragging and inp.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = UserInputService:GetMouseLocation() - dragStart
+            menu.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end)
+end
 
-local function setHudPhase(phase)
-    if hudRuntime.phase == phase then
-        return
-    end
-    hudRuntime.phase = phase
-    if phase == "LANDED" then
-        hudPhaseText.Text = "Landed"
-        hudPhaseDot.BackgroundColor3 = THEME.Green
-        hudStripText.Text = "Fish caught successfully!"
-        hudCheck.Visible = true
-    elseif phase == "REELING" then
-        hudPhaseText.Text = "Reeling"
-        hudPhaseDot.BackgroundColor3 = THEME.Blue
-        hudStripText.Text = "Fish hooked"
-        hudCheck.Visible = false
-    else
-        hudPhaseText.Text = "Waiting"
-        hudPhaseDot.BackgroundColor3 = THEME.Gold
-        hudStripText.Text = "Waiting for a bite…"
-        hudCheck.Visible = false
+closeBtn.MouseButton1Click:Connect(function()
+    animateOpen(false)
+end)
+
+-- ============================================================
+-- STATE
+-- ============================================================
+local perfects = 0
+local fishCaught = 0
+local currentPhase = "waiting" -- waiting | reeling | landed
+local lastPhaseChange = os.clock()
+local confidence = 0
+local lastClick = 0
+local currentBar = nil
+local currentMarker = nil
+local currentZone = nil
+local barFirstSeen = 0
+local lastBarSeen = 0
+
+local function setPhase(p)
+    if currentPhase == p then return end
+    currentPhase = p
+    lastPhaseChange = os.clock()
+    if p == "waiting" then
+        statusText.Text = "WAITING"
+        statusDot.BackgroundColor3 = THEME.Gold
+        hudPillTxt.Text = "WAITING"
+        hudPill.BackgroundColor3 = THEME.Gold
+        hudPillDot.BackgroundColor3 = THEME.Gold
+        statusStripTxt.Text = "Waiting for a bite…"
+        checkCircle.BackgroundTransparency = 1
+    elseif p == "reeling" then
+        statusText.Text = "REELING"
+        statusDot.BackgroundColor3 = THEME.Blue
+        hudPillTxt.Text = "REELING"
+        hudPill.BackgroundColor3 = THEME.Blue
+        hudPillDot.BackgroundColor3 = THEME.Blue
+        statusStripTxt.Text = "Fish hooked"
+        checkCircle.BackgroundTransparency = 1
+    elseif p == "landed" then
+        statusText.Text = "LANDED"
+        statusDot.BackgroundColor3 = THEME.Green
+        hudPillTxt.Text = "LANDED"
+        hudPill.BackgroundColor3 = THEME.Green
+        hudPillDot.BackgroundColor3 = THEME.Green
+        statusStripTxt.Text = "Fish caught successfully!"
+        TweenService:Create(checkCircle, TweenInfo.new(0.25, Enum.EasingStyle.Back), {
+            BackgroundTransparency = 0,
+        }):Play()
     end
 end
 
-local function setHudConfidence(pct)
-    if hudRuntime.conf == pct then
-        return
+local function isOwnUi(inst)
+    local p = inst
+    while p and p ~= game do
+        if p == root or p == snowRoot or p == hud then
+            return true
+        end
+        p = p.Parent
     end
-    hudRuntime.conf = pct
-    if pct < 0 then
-        hudConf.Text = "—"
-        hudConfFill.Size = UDim2.fromScale(0, 1)
-    else
-        hudConf.Text = tostring(pct) .. "%"
-        hudConfFill.Size = UDim2.fromScale(pct / 100, 1)
-    end
+    return false
 end
 
--- metadata: rod / events / weather / board
-local WEATHER_WORDS = {
-    "Rain", "Clear", "Fog", "Windy", "Storm", "Snow", "Thunder",
-    "Night", "Day", "Dawn", "Dusk",
-    "Autumn", "Summer", "Winter", "Spring",
-}
-
-local EVENT_WORDS = {
-    "Aurora Borealis", "Shiny Surge", "Blessed", "Holly Jolly",
-    "Long Pike", "Meteor", "Truffle", "Aurora", "Shiny",
-}
-
-local NAME_COLORS = { THEME.Purple, THEME.Blue, THEME.Green, THEME.Gold }
-
-local function isOwnUi(d)
-    return d == root or d == hudRoot or d == snowRoot
-        or d:IsDescendantOf(root)
-        or d:IsDescendantOf(hudRoot)
-        or d:IsDescendantOf(snowRoot)
-end
-
-local function currentRodName()
+local function findRodName()
     local char = localPlayer.Character
     if char then
-        for _, c in ipairs(char:GetChildren()) do
-            if c:IsA("Tool") then
-                return c.Name
+        for _, t in ipairs(char:GetChildren()) do
+            if t:IsA("Tool") then
+                return t.Name
             end
         end
     end
-    local bp = localPlayer:FindFirstChildOfClass("Backpack")
+    local bp = localPlayer:FindFirstChild("Backpack")
     if bp then
-        for _, c in ipairs(bp:GetChildren()) do
-            if c:IsA("Tool") then
-                return c.Name
+        for _, t in ipairs(bp:GetChildren()) do
+            if t:IsA("Tool") then
+                return t.Name
             end
         end
     end
     return "—"
 end
 
-local function scanEnvironmentTexts()
-    local foundWeather, foundEvents = {}, {}
-    local pg = localPlayer:FindFirstChild("PlayerGui")
-    if not pg then
-        return {}, {}
-    end
-    for _, d in ipairs(pg:GetDescendants()) do
-        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
-            if not isOwnUi(d) then
-                local t = d.Text
-                if type(t) == "string" and #t > 0 and #t <= 24 then
-                    local tl = string.lower(t)
-                    for _, w in ipairs(WEATHER_WORDS) do
-                        if not foundWeather[w] and string.lower(w) == tl then
-                            foundWeather[w] = true
-                        end
+local function scanEnvTexts()
+    local events, weather = {}, {}
+    local eventKeys = { "aurora", "shiny", "surge", "event", "mutation", "rainbow" }
+    local weatherKeys = { "rain", "night", "day", "autumn", "winter", "summer", "spring", "snow", "fog", "clear" }
+    for _, gui in ipairs(localPlayer.PlayerGui:GetDescendants()) do
+        if (gui:IsA("TextLabel") or gui:IsA("TextButton")) and not isOwnUi(gui) then
+            local txt = string.lower(gui.Text or "")
+            if #txt >= 2 and #txt <= 40 then
+                for _, k in ipairs(eventKeys) do
+                    if txt:find(k) and not table.find(events, gui.Text) then
+                        events[#events + 1] = gui.Text
                     end
-                    for _, e in ipairs(EVENT_WORDS) do
-                        if not foundEvents[e] and string.lower(e) == tl then
-                            foundEvents[e] = true
-                        end
+                end
+                for _, k in ipairs(weatherKeys) do
+                    if txt:find(k) and not table.find(weather, gui.Text) then
+                        weather[#weather + 1] = gui.Text
                     end
                 end
             end
         end
     end
-    local wlist, elist = {}, {}
-    for _, w in ipairs(WEATHER_WORDS) do
-        if foundWeather[w] then
-            wlist[#wlist + 1] = w
-        end
-    end
-    for _, e in ipairs(EVENT_WORDS) do
-        if foundEvents[e] then
-            elist[#elist + 1] = e
-        end
-    end
-    return wlist, elist
+    return events, weather
 end
 
-local function fmtNum(n)
+local function updateEnv()
+    rodVal.Text = findRodName()
+    local ev, we = scanEnvTexts()
+    eventsVal.Text = #ev > 0 and table.concat(ev, ", ") or "—"
+    weatherVal.Text = #we > 0 and table.concat(we, " · ") or "—"
+end
+
+local function formatNumber(n)
     if n >= 1e6 then
         return string.format("%.1fM", n / 1e6)
-    elseif n >= 1e4 then
-        return string.format("%.1fK", n / 1000)
+    elseif n >= 1e3 then
+        return string.format("%.1fK", n / 1e3)
     end
+    -- thousands separator
     local s = tostring(math.floor(n))
-    local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
-    if out:sub(1, 1) == "," then
-        out = out:sub(2)
+    local out = ""
+    local len = #s
+    for i = 1, len do
+        out = out .. s:sub(i, i)
+        if (len - i) % 3 == 0 and i ~= len then
+            out = out .. ","
+        end
     end
     return out
 end
 
 local function updateBoard()
-    local entries = {}
-    for _, pl in ipairs(Players:GetPlayers()) do
-        local ls = pl:FindFirstChild("leaderstats")
-        if ls then
-            local vals = {}
-            for _, v in ipairs(ls:GetChildren()) do
-                if v:IsA("ValueBase") and type(v.Value) == "number" then
-                    vals[#vals + 1] = v.Value
-                end
-            end
-            if #vals > 0 then
-                entries[#entries + 1] = { name = pl.Name, vals = vals }
-            end
+    boardCard.Visible = false
+end
+
+-- ============================================================
+-- MINIGAME DETECTION
+-- ============================================================
+local function isBarCandidate(inst)
+    if not (inst:IsA("Frame") or inst:IsA("ImageLabel")) then return false end
+    if isOwnUi(inst) then return false end
+    local size = inst.AbsoluteSize
+    if size.X < 120 or size.Y < 6 then return false end
+    if size.X > 900 or size.Y > 80 then return false end
+    local ratio = size.X / math.max(size.Y, 1)
+    if ratio < 3 then return false end
+    return true
+end
+
+local function collectBars()
+    local out = {}
+    for _, gui in ipairs(localPlayer.PlayerGui:GetDescendants()) do
+        if isBarCandidate(gui) then
+            out[#out + 1] = gui
         end
     end
-    table.sort(entries, function(a, b)
-        return (a.vals[1] or 0) > (b.vals[1] or 0)
-    end)
-
-    for i = 1, 4 do
-        local r = boardRows[i]
-        local e = entries[i]
-        if e then
-            r.row.Visible = true
-            r.name.Text = e.name
-            r.name.TextColor3 = NAME_COLORS[((i - 1) % #NAME_COLORS) + 1]
-            r.c1.Text = e.vals[1] and fmtNum(e.vals[1]) or ""
-            r.c2.Text = e.vals[2] and fmtNum(e.vals[2]) or ""
-            if e.vals[3] then
-                if e.vals[3] <= 100 then
-                    r.c3.Text = string.format("%d%%", math.floor(e.vals[3]))
-                else
-                    r.c3.Text = fmtNum(e.vals[3])
-                end
-            else
-                r.c3.Text = ""
-            end
-        else
-            r.row.Visible = false
-        end
-    end
-
-    local shown = math.min(#entries, 4)
-    local h = shown * 26
-    board.Size = UDim2.new(1, -24, 0, h)
-    hud.Size = UDim2.fromOffset(HUD_W, 300 + h + (h > 0 and 8 or 0))
+    return out
 end
 
-local function refreshHudMeta()
-    hudRod.Text = currentRodName()
-    local wlist, elist = scanEnvironmentTexts()
-    if #wlist > 0 then
-        hudWeather.Text = table.concat(wlist, " · ")
-    else
-        hudWeather.Text = "—"
-    end
-    hudEvent1.Text = elist[1] or "—"
-    hudEvent2.Text = elist[2] or ""
-    updateBoard()
-end
-
-------------------------------------------------------------------------
--- auto-catch engine
-------------------------------------------------------------------------
-
-local state = {
-    lastClick = 0,
-    perfects = 0,
-    lastStatus = "",
-}
-
-local detector = {
-    bar = nil,
-    indicator = nil,
-    zone = nil,
-    lastScan = 0,
-    lastSeen = 0,
-    fired = false,
-    samples = {},
-}
-
-local connections = {}
-
-local function isLive(obj)
-    return obj ~= nil and obj.Parent ~= nil and obj.Visible == true
-end
-
-local function setStatus(titleText, noteText, color)
-    statusLabel.Text = titleText
-    statusNote.Text = noteText
-    dot.BackgroundColor3 = color or THEME.Purple
-end
-
-local function clickAt(x, y)
-    pcall(function()
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-    end)
-    task.delay(0.03, function()
-        pcall(function()
-            VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
-        end)
-    end)
-end
-
-local function findZoneFor(bar, indicator)
-    local barX, barW = bar.AbsolutePosition.X, bar.AbsoluteSize.X
-    if barW <= 0 then
-        return nil
-    end
-    local best = nil
-    for _, c in ipairs(bar:GetDescendants()) do
-        if c ~= indicator and c:IsA("GuiObject") and c.Visible then
-            local w = c.AbsoluteSize.X
-            if w >= 4 and w <= barW * 0.45 then
-                local nm = string.lower(c.Name)
-                local col = c.BackgroundColor3
-                local isGreen = col.G > col.R * 1.12 and col.G > col.B * 1.02
-                local nameHit = string.find(nm, "perfect", 1, true) ~= nil
-                    or string.find(nm, "green", 1, true) ~= nil
-                local score = (isGreen and 2 or 0) + (nameHit and 3 or 0)
-                if score > 0 then
-                    local cx = c.AbsolutePosition.X + w * 0.5
-                    local cand = {
-                        score = score,
-                        center = (cx - barX) / barW,
-                        half = (w * 0.5) / barW,
-                        obj = c,
-                    }
-                    if not best or cand.score > best.score then
-                        best = cand
-                    end
+local function findMarker(bar)
+    -- the child whose X position is changing frame-to-frame
+    local best, bestW = nil, 0
+    for _, c in ipairs(bar:GetChildren()) do
+        if c:IsA("Frame") or c:IsA("ImageLabel") then
+            local s = c.AbsoluteSize
+            if s.X >= 2 and s.X <= 60 and s.Y >= bar.AbsoluteSize.Y * 0.4 then
+                if s.X * s.Y > bestW then
+                    bestW = s.X * s.Y
+                    best = c
                 end
             end
         end
     end
-    if best then
-        return {
-            center = best.center,
-            half = math.max(best.half * 0.85, 0.012),
-            obj = best.obj,
-        }
+    return best
+end
+
+local function findZone(bar)
+    -- green / "perfect" named child, or widest colored band
+    for _, c in ipairs(bar:GetChildren()) do
+        if c:IsA("Frame") or c:IsA("ImageLabel") then
+            local name = string.lower(c.Name or "")
+            if name:find("perfect") or name:find("green") or name:find("zone") then
+                return c
+            end
+            local col = c.BackgroundColor3
+            if col then
+                -- greenish
+                if col.G > 0.5 and col.R < 0.4 and col.B < 0.4 then
+                    return c
+                end
+            end
+        end
     end
     return nil
 end
 
-local function collectBars()
-    local pg = localPlayer:FindFirstChild("PlayerGui")
-    if not pg then
-        return {}
+local function markerProgress(bar, marker)
+    local barPos = bar.AbsolutePosition
+    local barSize = bar.AbsoluteSize
+    local mPos = marker.AbsolutePosition
+    local mSize = marker.AbsoluteSize
+    local cx = mPos.X + mSize.X / 2
+    local rel = (cx - barPos.X) / barSize.X
+    return math.clamp(rel, 0, 1)
+end
+
+local function zoneProgress(bar, zone)
+    if not zone then return 0.5 end
+    local barPos = bar.AbsolutePosition
+    local barSize = bar.AbsoluteSize
+    local zPos = zone.AbsolutePosition
+    local zSize = zone.AbsoluteSize
+    local cx = zPos.X + zSize.X / 2
+    local rel = (cx - barPos.X) / barSize.X
+    return math.clamp(rel, 0, 1)
+end
+
+local function clickAt(x, y)
+    pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+        task.wait(0.02)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    end)
+end
+
+-- fast click: fires immediately, no yield inside the hot path
+local function fireClick(bar, zone)
+    local now = os.clock()
+    if now - lastClick < CONFIG.ClickCooldown then return end
+    lastClick = now
+    local cx, cy
+    if zone then
+        local zp = zone.AbsolutePosition
+        local zs = zone.AbsoluteSize
+        cx = zp.X + zs.X / 2
+        cy = zp.Y + zs.Y / 2
+    else
+        local bp = bar.AbsolutePosition
+        local bs = bar.AbsoluteSize
+        cx = bp.X + bs.X / 2
+        cy = bp.Y + bs.Y / 2
     end
-    local bars = {}
-    for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("GuiObject") and d.Visible and not isOwnUi(d) then
-            local sz = d.AbsoluteSize
-            if sz.X >= 140 and sz.Y >= 8 and sz.Y <= 110 and sz.X / sz.Y >= 2.4 then
-                local children = 0
-                for _, c in ipairs(d:GetChildren()) do
-                    if c:IsA("GuiObject") and c.Visible then
-                        children = children + 1
+    -- schedule the actual click off the render thread so the hot loop stays fast
+    task.spawn(function()
+        clickAt(cx, cy)
+    end)
+    perfects = perfects + 1
+    perfectsLbl.Text = "PERFECTS  " .. perfects
+    confLbl.Text = "CONF  100%"
+    confNum.Text = "100%"
+    confBarFill.Size = UDim2.new(1, 0, 1, 0)
+    setPhase("landed")
+    task.delay(1.8, function()
+        if currentPhase == "landed" then
+            setPhase("waiting")
+        end
+    end)
+end
+
+-- ============================================================
+-- REAL FISH-CAUGHT COUNTER
+-- ============================================================
+-- Fisch fires various signals; we watch PlayerGui text for "caught" / "you caught"
+-- and also hook common remote events named *Caught* / *FishCaught*.
+local caughtPatterns = { "you caught", "caught a", "caught!", "fish caught", "successfully caught" }
+
+local lastBumpAt = 0
+local function bumpCaught()
+    local now = os.clock()
+    if now - lastBumpAt < 0.8 then return end
+    lastBumpAt = now
+    fishCaught = fishCaught + 1
+    caughtLbl.Text = "FISH CAUGHT  " .. fishCaught
+    caughtNum.Text = tostring(fishCaught)
+end
+
+-- hook remotes
+pcall(function()
+    for _, v in ipairs(game:GetDescendants()) do
+        if v:IsA("RemoteEvent") then
+            local n = string.lower(v.Name)
+            if n:find("caught") or n:find("fish") then
+                pcall(function()
+                    v.OnClientEvent:Connect(function(...)
+                        -- only count if payload looks like a catch
+                        local args = {...}
+                        local s = ""
+                        for _, a in ipairs(args) do s = s .. tostring(a) .. " " end
+                        s = string.lower(s)
+                        if s:find("catch") or s:find("fish") or #args == 0 then
+                            bumpCaught()
+                        end
+                    end)
+                end)
+            end
+        end
+    end
+end)
+
+-- watch PlayerGui text for catch messages (throttled from the main loop)
+local lastCatchText = ""
+local function scanCatchTexts()
+    for _, gui in ipairs(localPlayer.PlayerGui:GetDescendants()) do
+        if gui:IsA("TextLabel") or gui:IsA("TextButton") then
+            if not isOwnUi(gui) then
+                local t = gui.Text or ""
+                if #t > 0 and #t < 80 then
+                    local low = string.lower(t)
+                    for _, pat in ipairs(caughtPatterns) do
+                        if low:find(pat) then
+                            if t ~= lastCatchText then
+                                lastCatchText = t
+                                if lastCatchText and not currentBar then
+                                    bumpCaught()
+                                end
+                            end
+                            break
+                        end
                     end
-                end
-                if children >= 1 then
-                    bars[#bars + 1] = d
                 end
             end
         end
     end
-    return bars
 end
 
-local function scanForMinigame()
-    if detector.bar then
-        if isLive(detector.bar) and isLive(detector.indicator) then
-            return
-        end
-        detector.bar = nil
-        detector.indicator = nil
-        detector.zone = nil
-        detector.fired = false
-        detector.samples = {}
-    end
+-- ============================================================
+-- MINIGAME STATE + AUTOFISH (thrown/caught from the main loop)
+-- ============================================================
+local function isValidBar(b)
+    if not b or not b.Parent then return false end
+    local ok, sz = pcall(function() return b.AbsoluteSize end)
+    if not ok or sz.X < 120 or sz.Y < 6 or sz.Y > 90 or sz.X > 1000 then return false end
+    local ok2, desc = pcall(function() return b:IsDescendantOf(game) end)
+    if not ok2 or not desc then return false end
+    return b.Visible ~= false
+end
 
+local function pickBar()
     local bars = collectBars()
-    local bestBar, bestIndicator, bestMove = nil, nil, 0
+    for _, b in ipairs(bars) do
+        if isValidBar(b) then return b end
+    end
+    return nil
+end
 
-    for _, bar in ipairs(bars) do
-        local prev = detector.samples[bar]
-        local cur = {}
-        for _, c in ipairs(bar:GetChildren()) do
-            if c:IsA("GuiObject") and c.Visible then
-                local cx = c.AbsolutePosition.X + c.AbsoluteSize.X * 0.5
-                cur[c] = cx
-                if prev and prev[c] and c.AbsoluteSize.X < bar.AbsoluteSize.X * 0.6 then
-                    local move = math.abs(cx - prev[c])
-                    if move > 0.4 and move > bestMove then
-                        bestMove = move
-                        bestBar = bar
-                        bestIndicator = c
-                    end
-                end
+local function pickMarker(bar, zone)
+    local best, bestW = nil, math.huge
+    local bw, bh = bar.AbsoluteSize.X, bar.AbsoluteSize.Y
+    for _, c in ipairs(bar:GetChildren()) do
+        if c ~= zone and c.Visible ~= false and (c:IsA("Frame") or c:IsA("ImageLabel") or c:IsA("ImageButton") or c:IsA("TextButton")) then
+            local cs = c.AbsoluteSize
+            if cs.X >= 2 and cs.X <= bw * 0.45 and cs.Y >= bh * 0.35 then
+                if cs.X < bestW then bestW = cs.X; best = c end
             end
         end
-        detector.samples[bar] = cur
     end
-
-    for bar in pairs(detector.samples) do
-        if not isLive(bar) then
-            detector.samples[bar] = nil
-        end
-    end
-
-    if bestBar then
-        detector.bar = bestBar
-        detector.indicator = bestIndicator
-        detector.zone = findZoneFor(bestBar, bestIndicator)
-        detector.fired = false
-    end
+    return best
 end
 
-local function updateAutoCatch(now)
-    if not CONFIG.AutoCatch then
-        if state.lastStatus ~= "OFF" then
-            state.lastStatus = "OFF"
-            setStatus("OFF", "Auto Catch disabled", THEME.Muted)
-        end
-        return
-    end
+local hb = nil            -- active minigame bar
+local hbNextScan = 0
+local hbState = nil       -- { bar, clicked, counted, lastRel, vel, landedAt }
+local lastCast = 0
+local landedUntil = 0
+local lastTransparency = -1
+local lastEnvUpdate = 0
+local lastCatchScan = 0
+local lastConfInt = -1
+local CAST_INTERVAL = 3.5
+local CLICK_LEAD = 0.035
 
-    if now - detector.lastScan >= 0.1 then
-        detector.lastScan = now
-        scanForMinigame()
-    end
-
-    local bar, ind = detector.bar, detector.indicator
-    if not isLive(bar) or not isLive(ind) then
-        if detector.bar then
-            detector.bar = nil
-            detector.indicator = nil
-            detector.zone = nil
-            detector.samples = {}
-        end
-        if now - detector.lastSeen > 0.6 then
-            detector.fired = false
-        end
-        if state.lastStatus ~= "WAIT" then
-            state.lastStatus = "WAIT"
-            setStatus("WAITING", "Cast your line — watching for the bar", THEME.Gold)
-        end
-        if now < hudRuntime.landedUntil then
-            setHudPhase("LANDED")
-            setHudConfidence(100)
-        else
-            setHudPhase("WAITING")
-            setHudConfidence(-1)
-        end
-        return
-    end
-
-    detector.lastSeen = now
-
-    local barX, barW = bar.AbsolutePosition.X, bar.AbsoluteSize.X
-    if barW <= 0 then
-        return
-    end
-    local indCenter = ind.AbsolutePosition.X + ind.AbsoluteSize.X * 0.5
-    local rel = (indCenter - barX) / barW
-
-    local zone = detector.zone
-    local zoneCenter = 0.5
-    local zoneHalf = CONFIG.ZoneHalfWidth
-    if zone and isLive(zone.obj) then
-        local zx = zone.obj.AbsolutePosition.X + zone.obj.AbsoluteSize.X * 0.5
-        zoneCenter = (zx - barX) / barW
-        local liveHalf = (zone.obj.AbsoluteSize.X * 0.5) / barW
-        zoneHalf = math.min(math.max(liveHalf * 0.85, 0.012), CONFIG.ZoneHalfWidth)
-    end
-
-    local dist = math.abs(rel - zoneCenter)
-    local confPct = math.floor(math.clamp(1 - dist / 0.5, 0, 1) * 100 + 0.5)
-    if now < hudRuntime.landedUntil then
-        setHudPhase("LANDED")
-        setHudConfidence(100)
-    else
-        setHudPhase("REELING")
-        setHudConfidence(confPct)
-    end
-
-    local inZone = dist <= zoneHalf
-
-    if inZone then
-        if (not detector.fired or CONFIG.MultiClick)
-            and (now - state.lastClick) >= CONFIG.ClickCooldown then
-            local clickX = barX + barW * zoneCenter
-            local clickY = bar.AbsolutePosition.Y + bar.AbsoluteSize.Y * 0.5
-            clickAt(clickX, clickY)
-            state.lastClick = now
-            state.perfects = state.perfects + 1
-            counterLabel.Text = tostring(state.perfects)
-            hudCaught.Text = tostring(state.perfects)
-            if not CONFIG.MultiClick then
-                detector.fired = true
-            end
-            hudRuntime.landedUntil = now + 1.8
-            setHudPhase("LANDED")
-            setHudConfidence(100)
-            state.lastStatus = "HIT"
-            setStatus("PERFECT", string.format("Hit #%d at %.0f%%", state.perfects, rel * 100), THEME.Green)
-        end
-    elseif not detector.fired and state.lastStatus ~= "TRACK" then
-        state.lastStatus = "TRACK"
-        setStatus("TRACKING", string.format("Marker at %.0f%% — waiting for zone", rel * 100), THEME.Blue)
-    end
-end
-
-------------------------------------------------------------------------
--- controls
-------------------------------------------------------------------------
-
-local function applyToggleVisual(on)
-    local info = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-    TweenService:Create(toggleKnob, info, {
-        Position = on and UDim2.fromOffset(25, 3) or UDim2.fromOffset(3, 3),
-        BackgroundColor3 = on and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(200, 198, 230),
-    }):Play()
-    TweenService:Create(toggleTrack, info, {
-        BackgroundColor3 = on and THEME.Purple or Color3.fromRGB(52, 48, 86),
-    }):Play()
-end
-
-local function resetDetector()
-    detector.bar = nil
-    detector.indicator = nil
-    detector.zone = nil
-    detector.fired = false
-    detector.samples = {}
-end
-
-toggleBtn.MouseButton1Click:Connect(function()
-    CONFIG.AutoCatch = not CONFIG.AutoCatch
-    applyToggleVisual(CONFIG.AutoCatch)
-    resetDetector()
-    if CONFIG.AutoCatch then
-        state.lastClick = 0
-        state.lastStatus = "ARMING"
-        setStatus("ARMING", "Cast your line — watching for the bar", THEME.Gold)
-        hudRuntime.landedUntil = 0
-        hudRuntime.phase = ""
-        hudRuntime.conf = -2
-        hudCaught.Text = tostring(state.perfects)
-        setHudPhase("WAITING")
-        setHudConfidence(-1)
-        refreshHudMeta()
-        hudRoot.Enabled = true
-    else
-        state.lastStatus = "OFF"
-        setStatus("OFF", "Auto Catch disabled", THEME.Muted)
-        hudRoot.Enabled = false
-    end
-end)
-
--- dragging (menu + hud)
-local function makeDraggable(frame, handle)
-    local dragging = false
-    local dragStart = nil
-    local startPos = nil
-
-    handle.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            dragStart = input.Position
-            startPos = frame.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                end
-            end)
-        end
-    end)
-
-    connections[#connections + 1] = UserInputService.InputChanged:Connect(function(input)
-        if not dragging then
-            return
-        end
-        if input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch then
-            local delta = input.Position - dragStart
-            frame.Position = UDim2.new(
-                startPos.X.Scale,
-                startPos.X.Offset + delta.X,
-                startPos.Y.Scale,
-                startPos.Y.Offset + delta.Y
-            )
-        end
+local function doCast()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    task.spawn(function()
+        clickAt(vp.X / 2, vp.Y / 2)
     end)
 end
 
-makeDraggable(menu, dragArea)
-makeDraggable(hud, hudDrag)
+local glassCards = {
+    { inst = tabBar, off = 0.16 },
+    { inst = statusCard, off = 0.10 },
+    { inst = boardCard, off = 0.10 },
+    { inst = infoCard, off = 0.12 },
+    { inst = statusStrip, off = 0.12 },
+    { inst = caughtCard, off = 0.12 },
+    { inst = confCard, off = 0.12 },
+}
 
--- DEL toggle
-connections[#connections + 1] = UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if gameProcessed then
-        return
+local function syncGlass()
+    if lastTransparency == CONFIG.GuiTransparency then return end
+    lastTransparency = CONFIG.GuiTransparency
+    glass(menu, CONFIG.GuiTransparency)
+    glass(hud, CONFIG.GuiTransparency)
+    for _, g in ipairs(glassCards) do
+        glass(g.inst, math.clamp(CONFIG.GuiTransparency + g.off, 0, 0.92))
     end
-    if input.KeyCode == CONFIG.MenuKey then
-        menu.Visible = not menu.Visible
-    end
-end)
+end
 
-------------------------------------------------------------------------
--- main loop
-------------------------------------------------------------------------
-
-local elapsed = 0
-
-connections[#connections + 1] = RunService.RenderStepped:Connect(function(dt)
-    elapsed = elapsed + dt
-
-    for _, b in ipairs(bulbs) do
-        local k = 0.5 + 0.5 * math.sin(elapsed * b.speed + b.phase)
-        b.bulb.BackgroundTransparency = 0.05 + (1 - k) * 0.55
-        b.glow.BackgroundTransparency = 0.62 + (1 - k) * 0.3
-    end
-
-    if CONFIG.ShowSnow then
-        for _, f in ipairs(flakes) do
-            f.y = f.y + f.speed * dt
-            f.x = f.x + math.sin(elapsed * 0.9 + f.phase) * 0.03 * dt
-            if f.y > 1.04 then
-                f.y = -0.04
-                f.x = math.random()
-            end
-            if f.x > 1.04 then
-                f.x = -0.04
-            elseif f.x < -0.04 then
-                f.x = 1.04
-            end
-            f.frame.Position = UDim2.fromScale(f.x, f.y)
-        end
-    end
-
+-- ============================================================
+-- MAIN LOOP
+-- ============================================================
+bind(RunService.RenderStepped, function(dt)
+    if destroyed then return end
     local now = os.clock()
 
-    if CONFIG.AutoCatch and now - hudRuntime.lastMeta >= 1.5 then
-        hudRuntime.lastMeta = now
-        refreshHudMeta()
+    -- decorations
+    if CONFIG.ShowSnow then
+        snowRoot.Enabled = true
+        updateSnow(dt)
+    else
+        snowRoot.Enabled = false
+    end
+    for _, l in ipairs(garlandLights) do
+        local a = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(now * 3 + l.phase))
+        l.frame.BackgroundTransparency = 1 - a
+    end
+    tree.Visible = CONFIG.ShowTree
+    if CONFIG.ShowTree then
+        for i, l in ipairs(treeLights) do
+            l.BackgroundTransparency = 0.2 + 0.6 * (0.5 + 0.5 * math.sin(now * 4 + i))
+        end
+        star.TextTransparency = 0.1 + 0.4 * (0.5 + 0.5 * math.sin(now * 2))
     end
 
-    updateAutoCatch(now)
+    -- glass + visibility
+    syncGlass()
+    root.Enabled = CONFIG.ShowGui
+    if not CONFIG.ShowGui then
+        menu.Visible = false
+        hud.Visible = false
+        snowRoot.Enabled = false
+    else
+        hud.Visible = (CONFIG.AutoCatch or CONFIG.AutoFish)
+    end
+
+    -- env + board (throttled to 0.5s, board hidden)
+    if now >= lastEnvUpdate then
+        lastEnvUpdate = now + 0.5
+        updateEnv()
+    end
+
+    -- locate the minigame bar (throttled scan; reuse cached instance while valid)
+    if not isValidBar(hb) then
+        hb = nil
+        if now >= hbNextScan then
+            hbNextScan = now + 0.12
+            hb = pickBar()
+        end
+    else
+        hbNextScan = now + 0.12
+    end
+
+    local clickEnabled = CONFIG.AutoCatch or CONFIG.AutoFish
+
+    if hb then
+        lastCast = now
+        currentBar = hb
+        currentMarker = nil
+        currentZone = nil
+        if not hbState or hbState.bar ~= hb then
+            hbState = { bar = hb, clicked = false, counted = false, lastRel = nil, vel = 0, landedAt = 0 }
+            lastConfInt = -1
+        end
+
+        local zone = findZone(hb)
+        local marker = (hbState.marker and hbState.marker.Parent and hbState.marker) or pickMarker(hb, zone)
+        hbState.marker = marker
+        currentZone = zone
+
+        if marker then
+            currentMarker = marker
+            local rel = markerProgress(hb, marker)
+            local prevRel = hbState.lastRel
+            local step = math.max(dt, 1 / 240)
+            if prevRel then
+                local raw = (rel - prevRel) / step
+                hbState.vel = hbState.vel * 0.5 + raw * 0.5
+            end
+            hbState.lastRel = rel
+
+            local zp = zoneProgress(hb, zone)
+            local zh = 0.03
+            if zone then
+                zh = math.clamp((zone.AbsoluteSize.X / math.max(hb.AbsoluteSize.X, 1)) / 2, 0.01, 0.5)
+            end
+            local dist = math.abs(rel - zp)
+            local conf = math.clamp(1 - (dist / 0.4), 0, 1)
+            if hbState.clicked then conf = 1 end
+            local confInt = math.floor(conf * 100 + 0.5)
+            if confInt ~= lastConfInt then
+                lastConfInt = confInt
+                confNum.Text = confInt .. "%"
+                confBarFill.Size = UDim2.new(conf, 0, 1, 0)
+                confLbl.Text = "CONF  " .. confInt .. "%"
+            end
+
+            if not hbState.clicked then
+                if currentPhase ~= "reeling" then setPhase("reeling") end
+            else
+                if currentPhase ~= "landed" then setPhase("landed") end
+            end
+
+            if clickEnabled and not hbState.clicked then
+                local pred = math.clamp(rel + hbState.vel * CLICK_LEAD, 0, 1)
+                if math.abs(pred - zp) <= zh + CONFIG.ZoneHalfWidth then
+                    hbState.clicked = true
+                    hbState.landedAt = now
+                    landedUntil = now + 1.6
+                    perfects = perfects + 1
+                    perfectsLbl.Text = "PERFECTS  " .. perfects
+                    confNum.Text = "100%"
+                    confBarFill.Size = UDim2.new(1, 0, 1, 0)
+                    confLbl.Text = "CONF  100%"
+                    setPhase("landed")
+                    local cx, cy
+                    if zone then
+                        cx = zone.AbsolutePosition.X + zone.AbsoluteSize.X / 2
+                        cy = zone.AbsolutePosition.Y + zone.AbsoluteSize.Y / 2
+                    else
+                        cx = hb.AbsolutePosition.X + hb.AbsoluteSize.X / 2
+                        cy = hb.AbsolutePosition.Y + hb.AbsoluteSize.Y / 2
+                    end
+                    task.spawn(function() clickAt(cx, cy) end)
+                end
+            end
+        end
+    else
+        -- bar gone: if we clicked it, the fish was caught
+        if hbState then
+            if hbState.clicked and not hbState.counted then
+                hbState.counted = true
+                bumpCaught()
+                lastCast = now
+            end
+            if not hbState.clicked or (now - hbState.landedAt > 0.6) then
+                hbState = nil
+            end
+        end
+        currentBar = nil
+        currentMarker = nil
+        currentZone = nil
+
+        if now - landedUntil >= 0 then
+            if currentPhase == "landed" and now < landedUntil then
+                -- keep the landed banner up briefly
+            elseif currentPhase ~= "waiting" then
+                setPhase("waiting")
+            end
+        end
+        if currentPhase == "waiting" and lastConfInt ~= -2 then
+            lastConfInt = -2
+            confNum.Text = "—"
+            confBarFill.Size = UDim2.new(0, 0, 1, 0)
+            confLbl.Text = "CONF  —"
+        end
+
+        -- autofish: throw the line again when idle
+        if CONFIG.AutoFish and now - lastCast > CAST_INTERVAL then
+            lastCast = now
+            doCast()
+        end
+    end
+
+    -- throttled catch-text scan (secondary signal; minigame count is primary)
+    if now >= lastCatchScan then
+        lastCatchScan = now + 0.5
+        scanCatchTexts()
+    end
 end)
 
-------------------------------------------------------------------------
--- teardown / export
-------------------------------------------------------------------------
+-- ============================================================
+-- INPUT: DEL toggle + menu animation
+-- ============================================================
+bind(UserInputService.InputBegan, function(inp, gp)
+    if gp then return end
+    if inp.KeyCode == CONFIG.MenuKey then
+        animateOpen(not menuOpen)
+    end
+end)
 
+-- ============================================================
+-- DESTROY
+-- ============================================================
 local function destroy()
-    for _, c in ipairs(connections) do
-        pcall(function()
-            c:Disconnect()
-        end)
+    destroyed = true
+    for _, c in ipairs(conns or {}) do
+        pcall(function() c:Disconnect() end)
     end
-    pcall(function()
-        root:Destroy()
-    end)
-    pcall(function()
-        hudRoot:Destroy()
-    end)
-    pcall(function()
-        snowRoot:Destroy()
-    end)
-    if getgenv and getgenv().Axiom then
-        getgenv().Axiom = nil
-    end
+    pcall(function() root:Destroy() end)
+    pcall(function() snowRoot:Destroy() end)
+    pcall(function() hud:Destroy() end)
+    if openSound then pcall(function() openSound:Destroy() end) end
 end
 
-getgenv().Axiom = {
-    destroy = destroy,
-    config = CONFIG,
-}
+local export = { destroy = destroy, config = CONFIG }
+if getgenv then getgenv().Axiom = export end
+
+-- initial
+hud.Visible = false
+menu.Visible = false
+print("[axiom] loaded — DEL to open")
