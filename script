@@ -1,13 +1,19 @@
--- Axiom | Voxel Wars
--- Features: ESP, Aimbot (FOV circle), Spinbot, Third Person
--- DEL toggles the menu | Hold RMB to aim
+--[[
+    AXIOM — Voxel Wars
+    Features: ESP (wallhack) • Aimbot + FOV circle • Spinbot • Third Person
+
+    Menu toggle : DELETE
+    Aim         : hold RIGHT MOUSE BUTTON (RMB)
+    Executor    : must expose the global Drawing library
+]]
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
 
 if not Drawing then
-    warn("[Axiom] This executor has no Drawing library.")
+    warn("[Axiom] Drawing library is not available in this executor.")
     return
 end
 
@@ -17,12 +23,17 @@ while not LocalPlayer do
     LocalPlayer = Players.LocalPlayer
 end
 
--- Unload a previous Axiom instance if the script is re-executed.
-local Env = _G
-if getgenv then
-    local ok, env = pcall(getgenv)
-    if ok and type(env) == "table" then Env = env end
+local function getEnv()
+    if getgenv then
+        local ok, env = pcall(getgenv)
+        if ok and type(env) == "table" then
+            return env
+        end
+    end
+    return _G
 end
+
+local Env = getEnv()
 if Env.Axiom and Env.Axiom.Destroy then
     pcall(Env.Axiom.Destroy)
 end
@@ -54,20 +65,20 @@ local Theme = {
 
 local Connections = {}
 local function connect(signal, callback)
-    local c = signal:Connect(callback)
-    table.insert(Connections, c)
-    return c
+    local connection = signal:Connect(callback)
+    table.insert(Connections, connection)
+    return connection
 end
 
 local function new(className, props)
     local inst = Instance.new(className)
-    for k, v in pairs(props) do
-        inst[k] = v
+    for key, value in pairs(props) do
+        inst[key] = value
     end
     return inst
 end
 
---// GUI parent
+--// ScreenGui
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "Axiom"
 ScreenGui.ResetOnSpawn = false
@@ -77,16 +88,20 @@ ScreenGui.DisplayOrder = 999999
 
 local parented = false
 if gethui then
-    parented = pcall(function() ScreenGui.Parent = gethui() end)
+    parented = pcall(function()
+        ScreenGui.Parent = gethui()
+    end)
 end
 if not parented then
-    parented = pcall(function() ScreenGui.Parent = game:GetService("CoreGui") end)
+    parented = pcall(function()
+        ScreenGui.Parent = CoreGui
+    end)
 end
 if not parented or not ScreenGui.Parent then
     ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 end
 
---// Menu frame
+--// Menu
 local Menu = new("Frame", {
     Name = "Menu",
     Parent = ScreenGui,
@@ -100,7 +115,7 @@ local Menu = new("Frame", {
 new("UICorner", { CornerRadius = UDim.new(0, 12), Parent = Menu })
 new("UIStroke", { Color = Color3.fromRGB(52, 36, 96), Thickness = 1, Parent = Menu })
 
-new("Frame", {
+local strip = new("Frame", {
     Name = "Strip",
     Parent = Menu,
     BackgroundColor3 = Theme.Accent,
@@ -108,12 +123,7 @@ new("Frame", {
     Position = UDim2.new(0, 18, 0, 0),
     Size = UDim2.new(1, -36, 0, 2),
 })
-    :GetPropertyChangedSignal("Parent") -- noop, strip created below with corner
-
-local strip = Menu:FindFirstChild("Strip")
-if strip then
-    new("UICorner", { CornerRadius = UDim.new(1, 0), Parent = strip })
-end
+new("UICorner", { CornerRadius = UDim.new(1, 0), Parent = strip })
 
 local Header = new("Frame", {
     Name = "Header",
@@ -241,7 +251,9 @@ local function createToggle(label, key, onChange)
         enabled = not enabled
         Config[key] = enabled
         render()
-        if onChange then onChange(enabled) end
+        if onChange then
+            onChange(enabled)
+        end
     end)
 
     return row
@@ -318,7 +330,9 @@ local function createSlider(label, minVal, maxVal, defaultVal, onChange)
         fill.Size = UDim2.new(alpha, 0, 1, 0)
         knob.Position = UDim2.new(alpha, 0, 0.5, 0)
         valueLabel.Text = tostring(math.floor(value + 0.5))
-        if onChange then onChange(value) end
+        if onChange then
+            onChange(value)
+        end
     end
 
     local dragging = false
@@ -350,6 +364,442 @@ local function createSlider(label, minVal, maxVal, defaultVal, onChange)
     apply(defaultVal)
     return row
 end
---
--- PART 2 CONTINUES: third-person handler, row creation, ESP, aimbot, spinbot,
--- render loop, cleanup. Say next.
+
+--// Third person
+local savedCamera = nil
+
+local function setThirdPerson(enabled)
+    Config.ThirdPerson = enabled
+    if enabled then
+        if not savedCamera then
+            savedCamera = {
+                mode = LocalPlayer.CameraMode,
+                minZoom = LocalPlayer.CameraMinZoomDistance,
+                maxZoom = LocalPlayer.CameraMaxZoomDistance,
+            }
+        end
+        pcall(function()
+            LocalPlayer.CameraMaxZoomDistance = math.max(savedCamera.maxZoom, 30)
+            LocalPlayer.CameraMinZoomDistance = math.max(savedCamera.minZoom, 12)
+            LocalPlayer.CameraMode = Enum.CameraMode.Classic
+        end)
+    elseif savedCamera then
+        local saved = savedCamera
+        savedCamera = nil
+        pcall(function()
+            LocalPlayer.CameraMinZoomDistance = saved.minZoom
+            LocalPlayer.CameraMaxZoomDistance = saved.maxZoom
+            LocalPlayer.CameraMode = saved.mode
+        end)
+    end
+end
+
+--// Menu rows
+createToggle("ESP", "ESP")
+createToggle("Aimbot", "Aimbot")
+createToggle("Spinbot", "Spinbot")
+createToggle("Third Person", "ThirdPerson", setThirdPerson)
+createSlider("Aimbot FOV", 40, 320, Config.FOV, function(v)
+    Config.FOV = v
+end)
+
+new("TextLabel", {
+    Parent = Content,
+    LayoutOrder = nextOrder(),
+    BackgroundTransparency = 1,
+    Size = UDim2.new(1, 0, 0, 18),
+    Font = Enum.Font.Gotham,
+    Text = "Hold RMB to aim  •  DEL toggles menu",
+    TextColor3 = Theme.Muted,
+    TextSize = 11,
+})
+
+--// Drag
+local function makeDraggable(frame, handle)
+    local dragging = false
+    local dragStart, startPos
+
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+    connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+end
+
+makeDraggable(Menu, Header)
+
+connect(UserInputService.InputBegan, function(input)
+    if input.KeyCode == Enum.KeyCode.Delete then
+        Menu.Visible = not Menu.Visible
+    end
+end)
+
+--// Drawing helpers
+local function removeDrawing(d)
+    if not d then
+        return
+    end
+    local ok = pcall(function()
+        d:Remove()
+    end)
+    if not ok then
+        pcall(function()
+            d:Destroy()
+        end)
+    end
+end
+
+--// FOV circle
+local fovCircle = Drawing.new("Circle")
+fovCircle.Thickness = 1.5
+fovCircle.NumSides = 64
+fovCircle.Radius = Config.FOV
+fovCircle.Color = Theme.Accent
+fovCircle.Transparency = 1
+fovCircle.Filled = false
+fovCircle.Visible = false
+
+--// ESP
+local ESPColors = {
+    Enemy = Color3.fromRGB(255, 80, 96),
+    Team = Color3.fromRGB(80, 225, 130),
+    Name = Color3.fromRGB(255, 255, 255),
+    Health = Color3.fromRGB(96, 232, 128),
+    HealthMid = Color3.fromRGB(255, 200, 70),
+    HealthLow = Color3.fromRGB(255, 70, 80),
+    HealthBack = Color3.fromRGB(20, 22, 28),
+    Distance = Color3.fromRGB(205, 212, 228),
+}
+
+local ESP = {}
+
+local function destroyESP(player)
+    local obj = ESP[player]
+    if not obj then
+        return
+    end
+    for _, drawing in pairs(obj) do
+        removeDrawing(drawing)
+    end
+    ESP[player] = nil
+end
+
+local function createESP(player)
+    local obj = {
+        box = Drawing.new("Square"),
+        healthBack = Drawing.new("Square"),
+        healthFill = Drawing.new("Square"),
+        name = Drawing.new("Text"),
+        distance = Drawing.new("Text"),
+    }
+
+    obj.box.Thickness = 1.5
+    obj.box.Filled = false
+    obj.box.Transparency = 1
+    obj.box.Color = ESPColors.Enemy
+    obj.box.Visible = false
+
+    obj.healthBack.Filled = true
+    obj.healthBack.Transparency = 1
+    obj.healthBack.Color = ESPColors.HealthBack
+    obj.healthBack.Visible = false
+
+    obj.healthFill.Filled = true
+    obj.healthFill.Transparency = 1
+    obj.healthFill.Color = ESPColors.Health
+    obj.healthFill.Visible = false
+
+    obj.name.Size = 13
+    obj.name.Center = true
+    obj.name.Outline = true
+    obj.name.OutlineColor = Color3.fromRGB(0, 0, 0)
+    obj.name.Color = ESPColors.Name
+    obj.name.Visible = false
+
+    obj.distance.Size = 11
+    obj.distance.Center = true
+    obj.distance.Outline = true
+    obj.distance.OutlineColor = Color3.fromRGB(0, 0, 0)
+    obj.distance.Color = ESPColors.Distance
+    obj.distance.Visible = false
+
+    ESP[player] = obj
+    return obj
+end
+
+local function setESPVisible(obj, visible)
+    obj.box.Visible = visible
+    obj.healthBack.Visible = visible
+    obj.healthFill.Visible = visible
+    obj.name.Visible = visible
+    obj.distance.Visible = visible
+end
+
+local function isEnemy(player)
+    if player == LocalPlayer then
+        return false
+    end
+    if Config.TeamCheck and LocalPlayer.Team ~= nil and player.Team == LocalPlayer.Team then
+        return false
+    end
+    return true
+end
+
+local function updateESP()
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return
+    end
+    local camPos = camera.CFrame.Position
+    local viewport = camera.ViewportSize
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local obj = ESP[player] or createESP(player)
+            local char = player.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local visible = false
+
+            if Config.ESP and char and hum and root and hum.Health > 0 and isEnemy(player) then
+                local dist = (root.Position - camPos).Magnitude
+                if dist <= Config.ESPMaxDistance then
+                    local topY, bottomY = -math.huge, math.huge
+                    for _, part in ipairs(char:GetChildren()) do
+                        if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+                            local py = part.Position.Y
+                            local half = part.Size.Y * 0.5
+                            if py + half > topY then
+                                topY = py + half
+                            end
+                            if py - half < bottomY then
+                                bottomY = py - half
+                            end
+                        end
+                    end
+
+                    if topY > bottomY then
+                        local center = root.Position
+                        local topPos = Vector3.new(center.X, topY, center.Z)
+                        local bottomPos = Vector3.new(center.X, bottomY, center.Z)
+                        local topScreen, topOn = camera:WorldToViewportPoint(topPos)
+                        local bottomScreen, bottomOn = camera:WorldToViewportPoint(bottomPos)
+
+                        if topOn and bottomOn then
+                            local rightVec = camera.CFrame.RightVector
+                            local leftPoint = camera:WorldToViewportPoint(center - rightVec * 2.2)
+                            local rightPoint = camera:WorldToViewportPoint(center + rightVec * 2.2)
+                            local x1 = math.min(leftPoint.X, rightPoint.X)
+                            local x2 = math.max(leftPoint.X, rightPoint.X)
+                            local boxW = math.max(x2 - x1, 16)
+                            local boxX = (x1 + x2) * 0.5 - boxW * 0.5
+                            local boxY = math.min(topScreen.Y, bottomScreen.Y)
+                            local boxH = math.max(math.abs(bottomScreen.Y - topScreen.Y), 12)
+
+                            if boxX + boxW > 0 and boxX < viewport.X
+                                and boxY + boxH > 0 and boxY < viewport.Y then
+                                visible = true
+
+                                local sameTeam = LocalPlayer.Team ~= nil and player.Team == LocalPlayer.Team
+                                obj.box.Color = sameTeam and ESPColors.Team or ESPColors.Enemy
+                                obj.box.Position = Vector2.new(boxX, boxY)
+                                obj.box.Size = Vector2.new(boxW, boxH)
+
+                                obj.name.Text = player.DisplayName
+                                obj.name.Position = Vector2.new(boxX + boxW * 0.5, boxY - 16)
+
+                                obj.distance.Text = string.format("%dm", math.floor(dist + 0.5))
+                                obj.distance.Position = Vector2.new(boxX + boxW * 0.5, boxY + boxH + 3)
+
+                                local hp = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+                                local barX = boxX - 6
+                                obj.healthBack.Position = Vector2.new(barX, boxY)
+                                obj.healthBack.Size = Vector2.new(3, boxH)
+                                if hp > 0.5 then
+                                    obj.healthFill.Color = ESPColors.Health
+                                elseif hp > 0.25 then
+                                    obj.healthFill.Color = ESPColors.HealthMid
+                                else
+                                    obj.healthFill.Color = ESPColors.HealthLow
+                                end
+                                local fillH = boxH * hp
+                                obj.healthFill.Position = Vector2.new(barX, boxY + boxH - fillH)
+                                obj.healthFill.Size = Vector2.new(3, fillH)
+                            end
+                        end
+                    end
+                end
+            end
+
+            setESPVisible(obj, visible)
+        end
+    end
+end
+
+--// Aimbot target
+local function getAimTarget(camera, mouse)
+    local best, bestDist = nil, Config.FOV
+    for _, player in ipairs(Players:GetPlayers()) do
+        if isEnemy(player) then
+            local char = player.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local head = char and char:FindFirstChild("Head")
+            if hum and head and hum.Health > 0 then
+                local screen, onScreen = camera:WorldToViewportPoint(head.Position)
+                if onScreen then
+                    local d = (Vector2.new(screen.X, screen.Y) - mouse).Magnitude
+                    if d <= bestDist then
+                        bestDist = d
+                        best = player
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+--// Render loop
+local spinAngle = 0
+local spinApplied = false
+
+RunService:BindToRenderStep("AxiomCamera", Enum.RenderPriority.Camera.Value + 1, function(dt)
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return
+    end
+
+    local mouse = UserInputService:GetMouseLocation()
+
+    fovCircle.Visible = Config.Aimbot
+    if Config.Aimbot then
+        fovCircle.Position = mouse
+        fovCircle.Radius = Config.FOV
+    end
+
+    if Config.ThirdPerson and LocalPlayer.CameraMode ~= Enum.CameraMode.Classic then
+        pcall(function()
+            LocalPlayer.CameraMode = Enum.CameraMode.Classic
+        end)
+    end
+
+    local target = nil
+    if Config.Aimbot then
+        target = getAimTarget(camera, mouse)
+    end
+
+    local aiming = false
+    if target then
+        local char = target.Character
+        local head = char and char:FindFirstChild("Head")
+        if head and UserInputService:IsMouseButtonPressed(Config.AimKey) then
+            aiming = true
+            local desired = CFrame.lookAt(camera.CFrame.Position, head.Position)
+            camera.CFrame = camera.CFrame:Lerp(desired, math.clamp(Config.AimSmooth, 0.01, 1))
+        end
+    end
+
+    if target then
+        fovCircle.Color = Theme.Accent2
+    else
+        fovCircle.Color = Theme.Accent
+    end
+
+    if Config.Spinbot then
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if root and hum then
+            if hum.AutoRotate then
+                hum.AutoRotate = false
+            end
+            spinApplied = true
+            spinAngle = (spinAngle + Config.SpinSpeed * dt) % 360
+
+            local base = CFrame.new(root.Position)
+            if aiming and target and target.Character then
+                local targetHead = target.Character:FindFirstChild("Head")
+                if targetHead then
+                    local flat = Vector3.new(targetHead.Position.X, root.Position.Y, targetHead.Position.Z)
+                    if (flat - root.Position).Magnitude > 0.01 then
+                        base = CFrame.lookAt(root.Position, flat)
+                    end
+                end
+            end
+            root.CFrame = base * CFrame.Angles(0, math.rad(spinAngle), 0)
+        end
+    elseif spinApplied then
+        spinApplied = false
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum.AutoRotate = true
+        end
+    end
+
+    updateESP()
+end)
+
+connect(Players.PlayerRemoving, function(player)
+    destroyESP(player)
+end)
+
+--// Unload
+local function Destroy()
+    pcall(function()
+        RunService:UnbindFromRenderStep("AxiomCamera")
+    end)
+
+    for i = #Connections, 1, -1 do
+        pcall(function()
+            Connections[i]:Disconnect()
+        end)
+        Connections[i] = nil
+    end
+
+    for player in pairs(ESP) do
+        destroyESP(player)
+    end
+    removeDrawing(fovCircle)
+
+    if spinApplied then
+        spinApplied = false
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum.AutoRotate = true
+        end
+    end
+    if Config.ThirdPerson then
+        pcall(setThirdPerson, false)
+    end
+    if ScreenGui then
+        ScreenGui:Destroy()
+    end
+end
+
+Env.Axiom = {
+    Destroy = Destroy,
+    Config = Config,
+}
