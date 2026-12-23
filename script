@@ -370,6 +370,36 @@ end
 
 --// Third person
 local savedCamera = nil
+local TPMinZoom = 12
+local TPMaxZoom = 30
+
+-- Re-asserted every frame and on property change: the game forces first person
+-- back roughly a second after we enable third person, so one-shot writes lose.
+local function enforceThirdPerson()
+    if not Config.ThirdPerson or not savedCamera then
+        return
+    end
+    if LocalPlayer.CameraMode ~= Enum.CameraMode.Classic then
+        pcall(function()
+            LocalPlayer.CameraMode = Enum.CameraMode.Classic
+        end)
+    end
+    if LocalPlayer.CameraMaxZoomDistance < TPMaxZoom then
+        pcall(function()
+            LocalPlayer.CameraMaxZoomDistance = TPMaxZoom
+        end)
+    end
+    if LocalPlayer.CameraMinZoomDistance < TPMinZoom then
+        pcall(function()
+            LocalPlayer.CameraMinZoomDistance = TPMinZoom
+        end)
+    end
+    if UserInputService.MouseBehavior == Enum.MouseBehavior.LockFirstPerson then
+        pcall(function()
+            UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+        end)
+    end
+end
 
 local function setThirdPerson(enabled)
     Config.ThirdPerson = enabled
@@ -381,11 +411,12 @@ local function setThirdPerson(enabled)
                 maxZoom = LocalPlayer.CameraMaxZoomDistance,
             }
         end
-        pcall(function()
-            LocalPlayer.CameraMaxZoomDistance = math.max(savedCamera.maxZoom, 30)
-            LocalPlayer.CameraMinZoomDistance = math.max(savedCamera.minZoom, 12)
-            LocalPlayer.CameraMode = Enum.CameraMode.Classic
-        end)
+        TPMaxZoom = math.max(savedCamera.maxZoom, 30)
+        TPMinZoom = math.max(savedCamera.minZoom, 12)
+        if TPMinZoom > TPMaxZoom then
+            TPMaxZoom = TPMinZoom
+        end
+        enforceThirdPerson()
     elseif savedCamera then
         local saved = savedCamera
         savedCamera = nil
@@ -396,6 +427,22 @@ local function setThirdPerson(enabled)
         end)
     end
 end
+
+connect(LocalPlayer:GetPropertyChangedSignal("CameraMode"), function()
+    if Config.ThirdPerson then
+        enforceThirdPerson()
+    end
+end)
+connect(LocalPlayer:GetPropertyChangedSignal("CameraMinZoomDistance"), function()
+    if Config.ThirdPerson then
+        enforceThirdPerson()
+    end
+end)
+connect(LocalPlayer:GetPropertyChangedSignal("CameraMaxZoomDistance"), function()
+    if Config.ThirdPerson then
+        enforceThirdPerson()
+    end
+end)
 
 --// Menu rows
 createToggle("ESP", "ESP")
@@ -875,32 +922,6 @@ local function getAimTarget(camera, mouse)
     return best
 end
 
---// Camera lock (Scriptable stops the default camera fighting the aimbot)
-local cameraScriptable = false
-local savedCameraType = nil
-
-local function setCameraScriptable(on)
-    local camera = workspace.CurrentCamera
-    if not camera then
-        return
-    end
-    if on then
-        if not cameraScriptable then
-            savedCameraType = camera.CameraType
-            cameraScriptable = true
-        end
-        if camera.CameraType ~= Enum.CameraType.Scriptable then
-            camera.CameraType = Enum.CameraType.Scriptable
-        end
-    elseif cameraScriptable then
-        cameraScriptable = false
-        pcall(function()
-            camera.CameraType = savedCameraType or Enum.CameraType.Custom
-        end)
-        savedCameraType = nil
-    end
-end
-
 --// Anti-recoil + silent aim hooks
 local Active = true
 local silentTargetPos = nil
@@ -912,10 +933,23 @@ local localMouse = LocalPlayer:GetMouse()
 
 -- Set while Axiom itself writes the camera so our writes bypass the filter.
 local axiomWritingCamera = false
+-- True while the aimbot is actively steering the camera this frame.
+local axiomAiming = false
 local lastFireTime = -math.huge
 
-local MOUSE_RAD_PER_PIXEL = 0.012
-local RECOIL_DEADZONE = math.rad(0.15)
+-- Mark the trigger on the input event itself so even the first shot's kick is
+-- already behind the recoil filter on the same frame.
+connect(UserInputService.InputBegan, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and not menuOpenState then
+        lastFireTime = os.clock()
+    end
+end)
+
+-- Roblox default camera turns roughly 0.005 rad per mouse pixel; the old 0.012
+-- let recoil slip through under the mouse allowance.
+local MOUSE_RAD_PER_PIXEL = 0.005
+-- Tiny only: any real recoil kick is above this and gets clamped away.
+local RECOIL_DEADZONE = math.rad(0.02)
 
 local function isFiring()
     return os.clock() - lastFireTime <= 0.3
@@ -1060,7 +1094,8 @@ local function installHooks()
 
     pcall(function()
         originalNewindex = hookmetamethod(game, "__newindex", function(self, key, value)
-            if Active and Config.NoRecoil and isFiring() and not axiomWritingCamera then
+            if Active and Config.NoRecoil and isFiring() and not axiomWritingCamera
+                and not axiomAiming then
                 if key == "CFrame" and typeof(value) == "CFrame" then
                     local camera = workspace.CurrentCamera
                     if camera and self == camera then
@@ -1084,6 +1119,7 @@ installHooks()
 --// Render loop
 local spinAngle = 0
 local spinApplied = false
+local smoothedAimPoint = nil
 
 RunService:BindToRenderStep("AxiomCamera", Enum.RenderPriority.Camera.Value + 1, function(dt)
     local camera = workspace.CurrentCamera
@@ -1105,10 +1141,8 @@ RunService:BindToRenderStep("AxiomCamera", Enum.RenderPriority.Camera.Value + 1,
         fovCircle.Radius = Config.FOV
     end
 
-    if Config.ThirdPerson and LocalPlayer.CameraMode ~= Enum.CameraMode.Classic then
-        pcall(function()
-            LocalPlayer.CameraMode = Enum.CameraMode.Classic
-        end)
+    if Config.ThirdPerson then
+        enforceThirdPerson()
     end
 
     local target = nil
@@ -1127,17 +1161,28 @@ RunService:BindToRenderStep("AxiomCamera", Enum.RenderPriority.Camera.Value + 1,
     end
 
     local aiming = false
-    if Config.Aimbot and target and targetHead and not menuOpenState
+    -- Aimbot writes CFrame while CameraType stays Custom. Scriptable froze WASD
+    -- because the game's movement/camera code expects the default camera active.
+    if Config.Aimbot and targetHead and not menuOpenState
         and UserInputService:IsMouseButtonPressed(Config.AimKey) then
         aiming = true
-        setCameraScriptable(true)
-        local desired = CFrame.lookAt(camera.CFrame.Position, targetHead.Position)
+        if not smoothedAimPoint then
+            smoothedAimPoint = targetHead.Position
+        else
+            local a = 1 - math.exp(-18 * dt)
+            smoothedAimPoint = smoothedAimPoint:Lerp(targetHead.Position, a)
+            if (smoothedAimPoint - targetHead.Position).Magnitude > 40 then
+                smoothedAimPoint = targetHead.Position
+            end
+        end
+        local aimCFrame = CFrame.lookAt(camera.CFrame.Position, smoothedAimPoint)
         axiomWritingCamera = true
-        camera.CFrame = camera.CFrame:Lerp(desired, math.clamp(Config.AimSmooth, 0.01, 1))
+        camera.CFrame = camera.CFrame:Lerp(aimCFrame, math.clamp(Config.AimSmooth, 0.01, 1))
         axiomWritingCamera = false
     else
-        setCameraScriptable(false)
+        smoothedAimPoint = nil
     end
+    axiomAiming = aiming
 
     if target then
         fovCircle.Color = Theme.Accent2
@@ -1184,7 +1229,7 @@ local lastStableCFrame = nil
 RunService:BindToRenderStep("AxiomRecoil", Enum.RenderPriority.Last.Value - 10, function()
     local camera = workspace.CurrentCamera
     if not camera or not Active or not Config.NoRecoil or not isFiring()
-        or menuOpenState or axiomWritingCamera then
+        or menuOpenState or axiomWritingCamera or axiomAiming then
         lastStableCFrame = nil
         return
     end
@@ -1246,6 +1291,8 @@ local function Destroy()
     end)
     lastStableCFrame = nil
     axiomWritingCamera = false
+    axiomAiming = false
+    smoothedAimPoint = nil
 
     if hooksInstalled then
         pcall(function()
@@ -1263,7 +1310,6 @@ local function Destroy()
     end
 
     setMenuVisible(false)
-    setCameraScriptable(false)
 
     for i = #Connections, 1, -1 do
         pcall(function()
