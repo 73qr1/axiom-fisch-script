@@ -1,8 +1,8 @@
 --[[
     AXIOM — Voxel Wars
-    Features: ESP (wallhack) • Aimbot + FOV circle • Spinbot • Third Person
+    Features: ESP + Skeleton • Aimbot + FOV circle • Silent Aim • No Recoil • Spinbot • Third Person
 
-    Menu toggle : DELETE
+    Menu toggle : DELETE (unlocks cursor while open)
     Aim         : hold RIGHT MOUSE BUTTON (RMB)
     Executor    : must expose the global Drawing library
 ]]
@@ -41,11 +41,14 @@ end
 --// Config
 local Config = {
     ESP = true,
+    Skeleton = true,
     Aimbot = true,
+    SilentAim = false,
+    NoRecoil = true,
     Spinbot = false,
     ThirdPerson = false,
     FOV = 120,
-    AimSmooth = 0.25,
+    AimSmooth = 0.45,
     AimKey = Enum.UserInputType.MouseButton2,
     TeamCheck = true,
     ESPMaxDistance = 1500,
@@ -107,8 +110,8 @@ local Menu = new("Frame", {
     Parent = ScreenGui,
     BackgroundColor3 = Theme.Bg,
     BorderSizePixel = 0,
-    Position = UDim2.fromOffset(80, 120),
-    Size = UDim2.fromOffset(252, 344),
+    Position = UDim2.fromOffset(80, 84),
+    Size = UDim2.fromOffset(252, 492),
     Visible = false,
     ClipsDescendants = false,
 })
@@ -290,7 +293,7 @@ local function createSlider(label, minVal, maxVal, defaultVal, onChange)
         Position = UDim2.new(1, -12, 0, 7),
         Size = UDim2.new(0, 70, 0, 16),
         Font = Enum.Font.GothamMedium,
-        Text = tostring(defaultVal),
+        Text = tostring(math.floor(defaultVal + 0.5)),
         TextColor3 = Theme.Accent,
         TextSize = 13,
         TextXAlignment = Enum.TextXAlignment.Right,
@@ -396,7 +399,10 @@ end
 
 --// Menu rows
 createToggle("ESP", "ESP")
+createToggle("Skeleton", "Skeleton")
 createToggle("Aimbot", "Aimbot")
+createToggle("Silent Aim", "SilentAim")
+createToggle("No Recoil", "NoRecoil")
 createToggle("Spinbot", "Spinbot")
 createToggle("Third Person", "ThirdPerson", setThirdPerson)
 createSlider("Aimbot FOV", 40, 320, Config.FOV, function(v)
@@ -449,9 +455,55 @@ end
 
 makeDraggable(Menu, Header)
 
+--// Menu open/close + cursor unlock
+local menuOpenState = false
+local savedMouseBehavior = nil
+local savedMouseIconEnabled = nil
+
+local function setMenuVisible(state)
+    if state == menuOpenState then
+        return
+    end
+    menuOpenState = state
+    Menu.Visible = state
+    if state then
+        savedMouseBehavior = UserInputService.MouseBehavior
+        savedMouseIconEnabled = UserInputService.MouseIconEnabled
+        pcall(function()
+            UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+            UserInputService.MouseIconEnabled = true
+        end)
+    else
+        pcall(function()
+            if savedMouseBehavior ~= nil then
+                UserInputService.MouseBehavior = savedMouseBehavior
+            end
+            if savedMouseIconEnabled ~= nil then
+                UserInputService.MouseIconEnabled = savedMouseIconEnabled
+            end
+        end)
+        savedMouseBehavior = nil
+        savedMouseIconEnabled = nil
+    end
+end
+
 connect(UserInputService.InputBegan, function(input)
     if input.KeyCode == Enum.KeyCode.Delete then
-        Menu.Visible = not Menu.Visible
+        setMenuVisible(not menuOpenState)
+    end
+end)
+
+-- Keeps the cursor free while the menu is open (games re-lock it every frame).
+RunService:BindToRenderStep("AxiomMouse", Enum.RenderPriority.Last.Value, function()
+    if menuOpenState then
+        pcall(function()
+            if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+                UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+            end
+            if not UserInputService.MouseIconEnabled then
+                UserInputService.MouseIconEnabled = true
+            end
+        end)
     end
 end)
 
@@ -492,6 +544,31 @@ local ESPColors = {
     Distance = Color3.fromRGB(205, 212, 228),
 }
 
+local R15_CHAINS = {
+    { "Head", "UpperTorso" },
+    { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" },
+    { "LeftUpperArm", "LeftLowerArm" },
+    { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" },
+    { "RightUpperArm", "RightLowerArm" },
+    { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" },
+    { "LeftUpperLeg", "LeftLowerLeg" },
+    { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" },
+    { "RightUpperLeg", "RightLowerLeg" },
+    { "RightLowerLeg", "RightFoot" },
+}
+
+local R6_CHAINS = {
+    { "Head", "Torso" },
+    { "Torso", "Left Arm" },
+    { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" },
+    { "Torso", "Right Leg" },
+}
+
 local ESP = {}
 
 local function destroyESP(player)
@@ -499,8 +576,11 @@ local function destroyESP(player)
     if not obj then
         return
     end
-    for _, drawing in pairs(obj) do
-        removeDrawing(drawing)
+    for _, key in ipairs({ "box", "healthBack", "healthFill", "name", "distance" }) do
+        removeDrawing(obj[key])
+    end
+    for _, entry in ipairs(obj.lines) do
+        removeDrawing(entry[3])
     end
     ESP[player] = nil
 end
@@ -512,6 +592,11 @@ local function createESP(player)
         healthFill = Drawing.new("Square"),
         name = Drawing.new("Text"),
         distance = Drawing.new("Text"),
+        lines = {},
+        rigChar = nil,
+        rigName = nil,
+        smoothVisible = false,
+        lastChar = nil,
     }
 
     obj.box.Thickness = 1.5
@@ -566,7 +651,84 @@ local function isEnemy(player)
     return true
 end
 
-local function updateESP()
+-- Projects a point only when it is in front of the camera; off-viewport points
+-- still return usable screen coordinates (stops box flicker at screen edges).
+local function projectPoint(camera, pos)
+    local rel = camera.CFrame:PointToObjectSpace(pos)
+    if rel.Z >= -0.1 then
+        return nil
+    end
+    local screen = camera:WorldToViewportPoint(pos)
+    return Vector2.new(screen.X, screen.Y)
+end
+
+local function rebuildSkeleton(obj, char, rigName, chains)
+    for _, entry in ipairs(obj.lines) do
+        removeDrawing(entry[3])
+    end
+    obj.lines = {}
+    obj.rigChar = char
+    obj.rigName = rigName
+    for _, pair in ipairs(chains) do
+        local line = Drawing.new("Line")
+        line.Color = ESPColors.Enemy
+        line.Thickness = 1
+        line.Transparency = 1
+        line.Visible = false
+        table.insert(obj.lines, { pair[1], pair[2], line })
+    end
+end
+
+local function updateSkeleton(obj, char, camera, color, visible)
+    if not char then
+        for _, entry in ipairs(obj.lines) do
+            entry[3].Visible = false
+        end
+        return
+    end
+
+    local hasR15 = char:FindFirstChild("UpperTorso") ~= nil
+    local hasR6 = char:FindFirstChild("Torso") ~= nil
+    local rigName = nil
+    if hasR15 then
+        rigName = "r15"
+    elseif hasR6 then
+        rigName = "r6"
+    end
+
+    if not rigName then
+        for _, entry in ipairs(obj.lines) do
+            entry[3].Visible = false
+        end
+        return
+    end
+
+    if obj.rigChar ~= char or obj.rigName ~= rigName then
+        rebuildSkeleton(obj, char, rigName, rigName == "r15" and R15_CHAINS or R6_CHAINS)
+    end
+
+    for _, entry in ipairs(obj.lines) do
+        local line = entry[3]
+        local a = char:FindFirstChild(entry[1])
+        local b = char:FindFirstChild(entry[2])
+        if visible and a and b and a:IsA("BasePart") and b:IsA("BasePart") then
+            local pa = projectPoint(camera, a.Position)
+            local pb = projectPoint(camera, b.Position)
+            if pa and pb then
+                line.From = pa
+                line.To = pb
+                line.Color = color
+                line.Visible = true
+            else
+                line.Visible = false
+            end
+        else
+            line.Visible = false
+        end
+    end
+end
+
+local function updateESP(dt)
     local camera = workspace.CurrentCamera
     if not camera then
         return
@@ -603,39 +765,65 @@ local function updateESP()
                         local center = root.Position
                         local topPos = Vector3.new(center.X, topY, center.Z)
                         local bottomPos = Vector3.new(center.X, bottomY, center.Z)
-                        local topScreen, topOn = camera:WorldToViewportPoint(topPos)
-                        local bottomScreen, bottomOn = camera:WorldToViewportPoint(bottomPos)
+                        local topScreen = projectPoint(camera, topPos)
+                        local bottomScreen = projectPoint(camera, bottomPos)
 
-                        if topOn and bottomOn then
-                            local rightVec = camera.CFrame.RightVector
-                            local leftPoint = camera:WorldToViewportPoint(center - rightVec * 2.2)
-                            local rightPoint = camera:WorldToViewportPoint(center + rightVec * 2.2)
-                            local x1 = math.min(leftPoint.X, rightPoint.X)
-                            local x2 = math.max(leftPoint.X, rightPoint.X)
-                            local boxW = math.max(x2 - x1, 16)
-                            local boxX = (x1 + x2) * 0.5 - boxW * 0.5
-                            local boxY = math.min(topScreen.Y, bottomScreen.Y)
+                        if topScreen and bottomScreen then
                             local boxH = math.max(math.abs(bottomScreen.Y - topScreen.Y), 12)
+                            local leftPoint = projectPoint(camera, center - camera.CFrame.RightVector * 2.2)
+                            local rightPoint = projectPoint(camera, center + camera.CFrame.RightVector * 2.2)
+                            local boxW, boxX
+                            if leftPoint and rightPoint then
+                                boxW = math.max(math.abs(rightPoint.X - leftPoint.X), 14)
+                                boxX = (leftPoint.X + rightPoint.X) * 0.5 - boxW * 0.5
+                            else
+                                boxW = math.max(boxH * 0.6, 14)
+                                boxX = topScreen.X - boxW * 0.5
+                            end
+                            local boxY = math.min(topScreen.Y, bottomScreen.Y)
 
-                            if boxX + boxW > 0 and boxX < viewport.X
-                                and boxY + boxH > 0 and boxY < viewport.Y then
+                            if not obj.smoothVisible or obj.lastChar ~= char then
+                                obj.smoothX, obj.smoothY = boxX, boxY
+                                obj.smoothW, obj.smoothH = boxW, boxH
+                            else
+                                local jump = math.abs(boxX - obj.smoothX)
+                                    + math.abs(boxY - obj.smoothY)
+                                    + math.abs(boxW - obj.smoothW)
+                                    + math.abs(boxH - obj.smoothH)
+                                -- Smooth only sub-pixel/animation jitter; snap on camera
+                                -- kicks, flicks and movement so boxes never trail behind.
+                                local a = jump > 12 and 1 or (1 - math.exp(-25 * dt))
+                                obj.smoothX = obj.smoothX + (boxX - obj.smoothX) * a
+                                obj.smoothY = obj.smoothY + (boxY - obj.smoothY) * a
+                                obj.smoothW = obj.smoothW + (boxW - obj.smoothW) * a
+                                obj.smoothH = obj.smoothH + (boxH - obj.smoothH) * a
+                            end
+                            obj.smoothVisible = true
+                            obj.lastChar = char
+
+                            local sx, sy = obj.smoothX, obj.smoothY
+                            local sw, sh = obj.smoothW, obj.smoothH
+
+                            if sx + sw > 0 and sx < viewport.X
+                                and sy + sh > 0 and sy < viewport.Y then
                                 visible = true
 
                                 local sameTeam = LocalPlayer.Team ~= nil and player.Team == LocalPlayer.Team
-                                obj.box.Color = sameTeam and ESPColors.Team or ESPColors.Enemy
-                                obj.box.Position = Vector2.new(boxX, boxY)
-                                obj.box.Size = Vector2.new(boxW, boxH)
+                                local color = sameTeam and ESPColors.Team or ESPColors.Enemy
+                                obj.box.Color = color
+                                obj.box.Position = Vector2.new(sx, sy)
+                                obj.box.Size = Vector2.new(sw, sh)
 
                                 obj.name.Text = player.DisplayName
-                                obj.name.Position = Vector2.new(boxX + boxW * 0.5, boxY - 16)
+                                obj.name.Position = Vector2.new(sx + sw * 0.5, sy - 16)
 
                                 obj.distance.Text = string.format("%dm", math.floor(dist + 0.5))
-                                obj.distance.Position = Vector2.new(boxX + boxW * 0.5, boxY + boxH + 3)
+                                obj.distance.Position = Vector2.new(sx + sw * 0.5, sy + sh + 3)
 
                                 local hp = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-                                local barX = boxX - 6
-                                obj.healthBack.Position = Vector2.new(barX, boxY)
-                                obj.healthBack.Size = Vector2.new(3, boxH)
+                                local barX = sx - 6
+                                obj.healthBack.Position = Vector2.new(barX, sy)
+                                obj.healthBack.Size = Vector2.new(3, sh)
                                 if hp > 0.5 then
                                     obj.healthFill.Color = ESPColors.Health
                                 elseif hp > 0.25 then
@@ -643,15 +831,21 @@ local function updateESP()
                                 else
                                     obj.healthFill.Color = ESPColors.HealthLow
                                 end
-                                local fillH = boxH * hp
-                                obj.healthFill.Position = Vector2.new(barX, boxY + boxH - fillH)
+                                local fillH = sh * hp
+                                obj.healthFill.Position = Vector2.new(barX, sy + sh - fillH)
                                 obj.healthFill.Size = Vector2.new(3, fillH)
+
+                                updateSkeleton(obj, char, camera, color, Config.Skeleton)
                             end
                         end
                     end
                 end
             end
 
+            if not visible then
+                obj.smoothVisible = false
+                updateSkeleton(obj, char, camera, ESPColors.Enemy, false)
+            end
             setESPVisible(obj, visible)
         end
     end
@@ -666,8 +860,9 @@ local function getAimTarget(camera, mouse)
             local hum = char and char:FindFirstChildOfClass("Humanoid")
             local head = char and char:FindFirstChild("Head")
             if hum and head and hum.Health > 0 then
-                local screen, onScreen = camera:WorldToViewportPoint(head.Position)
-                if onScreen then
+                local rel = camera.CFrame:PointToObjectSpace(head.Position)
+                if rel.Z < -0.1 then
+                    local screen = camera:WorldToViewportPoint(head.Position)
                     local d = (Vector2.new(screen.X, screen.Y) - mouse).Magnitude
                     if d <= bestDist then
                         bestDist = d
@@ -680,6 +875,212 @@ local function getAimTarget(camera, mouse)
     return best
 end
 
+--// Camera lock (Scriptable stops the default camera fighting the aimbot)
+local cameraScriptable = false
+local savedCameraType = nil
+
+local function setCameraScriptable(on)
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return
+    end
+    if on then
+        if not cameraScriptable then
+            savedCameraType = camera.CameraType
+            cameraScriptable = true
+        end
+        if camera.CameraType ~= Enum.CameraType.Scriptable then
+            camera.CameraType = Enum.CameraType.Scriptable
+        end
+    elseif cameraScriptable then
+        cameraScriptable = false
+        pcall(function()
+            camera.CameraType = savedCameraType or Enum.CameraType.Custom
+        end)
+        savedCameraType = nil
+    end
+end
+
+--// Anti-recoil + silent aim hooks
+local Active = true
+local silentTargetPos = nil
+local originalNamecall = nil
+local originalIndex = nil
+local originalNewindex = nil
+local hooksInstalled = false
+local localMouse = LocalPlayer:GetMouse()
+
+-- Set while Axiom itself writes the camera so our writes bypass the filter.
+local axiomWritingCamera = false
+local lastFireTime = -math.huge
+
+local MOUSE_RAD_PER_PIXEL = 0.012
+local RECOIL_DEADZONE = math.rad(0.15)
+
+local function isFiring()
+    return os.clock() - lastFireTime <= 0.3
+end
+
+-- Strips sudden pitch/yaw jumps that the mouse did not command. Recoil kicks
+-- land in one frame at full size; real mouse aim arrives in proportion to the
+-- frame's mouse delta, so the mouse-driven part is kept and the kick dropped.
+local function clampCameraDelta(value, cur)
+    local rel = cur:ToObjectSpace(value)
+    local rx, ry, rz = rel:ToOrientation()
+    local md = Vector2.new(0, 0)
+    pcall(function()
+        md = UserInputService:GetMouseDelta()
+    end)
+    local allowedUp = math.max(0, -md.Y) * MOUSE_RAD_PER_PIXEL
+    local allowedDown = math.max(0, md.Y) * MOUSE_RAD_PER_PIXEL
+    local allowedSide = math.abs(md.X) * MOUSE_RAD_PER_PIXEL
+    local clamped = false
+
+    if rx > allowedUp + RECOIL_DEADZONE then
+        rx = allowedUp
+        clamped = true
+    elseif rx < -(allowedDown + RECOIL_DEADZONE) then
+        rx = -allowedDown
+        clamped = true
+    end
+    if ry > allowedSide + RECOIL_DEADZONE then
+        ry = allowedSide
+        clamped = true
+    elseif ry < -(allowedSide + RECOIL_DEADZONE) then
+        ry = -allowedSide
+        clamped = true
+    end
+
+    if clamped then
+        return CFrame.new(value.Position) * cur.Rotation * CFrame.Angles(rx, ry, rz)
+    end
+    return value
+end
+
+local SHOT_HINTS = {
+    "shoot", "fire", "gun", "weapon", "attack", "hit", "shot",
+    "bullet", "projectile", "damage", "arrow", "bow", "melee", "swing", "combat",
+}
+
+local function isShotRemote(remote)
+    local name = ""
+    pcall(function()
+        name = remote.Name
+    end)
+    local lower = string.lower(name)
+    for _, hint in ipairs(SHOT_HINTS) do
+        if string.find(lower, hint, 1, true) then
+            return true
+        end
+    end
+    local char = LocalPlayer.Character
+    if char then
+        local ok, result = pcall(function()
+            return remote:IsDescendantOf(char)
+        end)
+        if ok and result then
+            return true
+        end
+    end
+    return false
+end
+
+local function installHooks()
+    if hooksInstalled or not hookmetamethod or not getnamecallmethod then
+        return
+    end
+    hooksInstalled = true
+
+    pcall(function()
+        originalNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            if Active and Config.SilentAim and silentTargetPos ~= nil then
+                local method = getnamecallmethod()
+
+                if method == "Raycast" and self == workspace
+                    and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+                    local args = { ... }
+                    local origin = args[1]
+                    local direction = args[2]
+                    if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
+                        local cam = workspace.CurrentCamera
+                        local camPos = cam and cam.CFrame.Position or origin
+                        local dir = silentTargetPos - origin
+                        if (origin - camPos).Magnitude < 20
+                            and direction.Magnitude > 0.01
+                            and dir.Magnitude > 0.01 then
+                            args[2] = dir.Unit * direction.Magnitude
+                            return originalNamecall(self, table.unpack(args))
+                        end
+                    end
+                elseif method == "FireServer" or method == "InvokeServer" then
+                    if isShotRemote(self) then
+                        local args = { ... }
+                        local cam = workspace.CurrentCamera
+                        local origin = cam and cam.CFrame.Position or Vector3.new()
+                        local changed = false
+                        for i = 1, #args do
+                            local v = args[i]
+                            if typeof(v) == "Vector3" then
+                                local mag = v.Magnitude
+                                local dir = silentTargetPos - origin
+                                if mag > 0.01 and mag <= 1.5 and dir.Magnitude > 0.01 then
+                                    args[i] = dir.Unit * mag
+                                    changed = true
+                                end
+                            elseif typeof(v) == "CFrame" then
+                                local pos = v.Position
+                                if (pos - origin).Magnitude < 20
+                                    and (silentTargetPos - pos).Magnitude > 0.01 then
+                                    args[i] = CFrame.lookAt(pos, silentTargetPos)
+                                    changed = true
+                                end
+                            end
+                        end
+                        if changed then
+                            return originalNamecall(self, table.unpack(args))
+                        end
+                    end
+                end
+            end
+
+            return originalNamecall(self, ...)
+        end)
+
+        originalIndex = hookmetamethod(game, "__index", function(self, key)
+            if Active and Config.SilentAim and silentTargetPos ~= nil
+                and key == "Hit" and self == localMouse then
+                local cam = workspace.CurrentCamera
+                if cam then
+                    return CFrame.lookAt(cam.CFrame.Position, silentTargetPos)
+                end
+            end
+            return originalIndex(self, key)
+        end)
+    end)
+
+    pcall(function()
+        originalNewindex = hookmetamethod(game, "__newindex", function(self, key, value)
+            if Active and Config.NoRecoil and isFiring() and not axiomWritingCamera then
+                if key == "CFrame" and typeof(value) == "CFrame" then
+                    local camera = workspace.CurrentCamera
+                    if camera and self == camera then
+                        value = clampCameraDelta(value, camera.CFrame)
+                    end
+                elseif key == "CameraOffset" and typeof(value) == "Vector3" and value.Y > 0 then
+                    local char = LocalPlayer.Character
+                    local hum = char and char:FindFirstChildOfClass("Humanoid")
+                    if hum and self == hum then
+                        value = Vector3.new(value.X, 0, value.Z)
+                    end
+                end
+            end
+            return originalNewindex(self, key, value)
+        end)
+    end)
+end
+
+installHooks()
+
 --// Render loop
 local spinAngle = 0
 local spinApplied = false
@@ -690,10 +1091,16 @@ RunService:BindToRenderStep("AxiomCamera", Enum.RenderPriority.Camera.Value + 1,
         return
     end
 
-    local mouse = UserInputService:GetMouseLocation()
+    if not menuOpenState
+        and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+        lastFireTime = os.clock()
+    end
 
-    fovCircle.Visible = Config.Aimbot
-    if Config.Aimbot then
+    local mouse = UserInputService:GetMouseLocation()
+    local anyAim = Config.Aimbot or Config.SilentAim
+
+    fovCircle.Visible = anyAim
+    if anyAim then
         fovCircle.Position = mouse
         fovCircle.Radius = Config.FOV
     end
@@ -705,19 +1112,31 @@ RunService:BindToRenderStep("AxiomCamera", Enum.RenderPriority.Camera.Value + 1,
     end
 
     local target = nil
-    if Config.Aimbot then
+    if anyAim and not menuOpenState then
         target = getAimTarget(camera, mouse)
     end
 
+    local targetHead = nil
+    if target and target.Character then
+        targetHead = target.Character:FindFirstChild("Head")
+    end
+
+    silentTargetPos = nil
+    if Config.SilentAim and target and targetHead then
+        silentTargetPos = targetHead.Position
+    end
+
     local aiming = false
-    if target then
-        local char = target.Character
-        local head = char and char:FindFirstChild("Head")
-        if head and UserInputService:IsMouseButtonPressed(Config.AimKey) then
-            aiming = true
-            local desired = CFrame.lookAt(camera.CFrame.Position, head.Position)
-            camera.CFrame = camera.CFrame:Lerp(desired, math.clamp(Config.AimSmooth, 0.01, 1))
-        end
+    if Config.Aimbot and target and targetHead and not menuOpenState
+        and UserInputService:IsMouseButtonPressed(Config.AimKey) then
+        aiming = true
+        setCameraScriptable(true)
+        local desired = CFrame.lookAt(camera.CFrame.Position, targetHead.Position)
+        axiomWritingCamera = true
+        camera.CFrame = camera.CFrame:Lerp(desired, math.clamp(Config.AimSmooth, 0.01, 1))
+        axiomWritingCamera = false
+    else
+        setCameraScriptable(false)
     end
 
     if target then
@@ -738,13 +1157,10 @@ RunService:BindToRenderStep("AxiomCamera", Enum.RenderPriority.Camera.Value + 1,
             spinAngle = (spinAngle + Config.SpinSpeed * dt) % 360
 
             local base = CFrame.new(root.Position)
-            if aiming and target and target.Character then
-                local targetHead = target.Character:FindFirstChild("Head")
-                if targetHead then
-                    local flat = Vector3.new(targetHead.Position.X, root.Position.Y, targetHead.Position.Z)
-                    if (flat - root.Position).Magnitude > 0.01 then
-                        base = CFrame.lookAt(root.Position, flat)
-                    end
+            if aiming and target and targetHead then
+                local flat = Vector3.new(targetHead.Position.X, root.Position.Y, targetHead.Position.Z)
+                if (flat - root.Position).Magnitude > 0.01 then
+                    base = CFrame.lookAt(root.Position, flat)
                 end
             end
             root.CFrame = base * CFrame.Angles(0, math.rad(spinAngle), 0)
@@ -758,7 +1174,60 @@ RunService:BindToRenderStep("AxiomCamera", Enum.RenderPriority.Camera.Value + 1,
         end
     end
 
-    updateESP()
+    updateESP(dt)
+end)
+
+-- Last-priority recoil stabilizer: catches camera rotation applied outside Lua
+-- metamethods (tweens / engine-side writes) and cancels the same kick.
+local lastStableCFrame = nil
+
+RunService:BindToRenderStep("AxiomRecoil", Enum.RenderPriority.Last.Value - 10, function()
+    local camera = workspace.CurrentCamera
+    if not camera or not Active or not Config.NoRecoil or not isFiring()
+        or menuOpenState or axiomWritingCamera then
+        lastStableCFrame = nil
+        return
+    end
+
+    local cur = camera.CFrame
+    local last = lastStableCFrame
+    lastStableCFrame = cur
+    if not last then
+        return
+    end
+
+    local rel = last:ToObjectSpace(cur)
+    local rx, ry, rz = rel:ToOrientation()
+    local md = Vector2.new(0, 0)
+    pcall(function()
+        md = UserInputService:GetMouseDelta()
+    end)
+    local allowedUp = math.max(0, -md.Y) * MOUSE_RAD_PER_PIXEL
+    local allowedDown = math.max(0, md.Y) * MOUSE_RAD_PER_PIXEL
+    local allowedSide = math.abs(md.X) * MOUSE_RAD_PER_PIXEL
+    local clamped = false
+
+    if rx > allowedUp + RECOIL_DEADZONE then
+        rx = allowedUp
+        clamped = true
+    elseif rx < -(allowedDown + RECOIL_DEADZONE) then
+        rx = -allowedDown
+        clamped = true
+    end
+    if ry > allowedSide + RECOIL_DEADZONE then
+        ry = allowedSide
+        clamped = true
+    elseif ry < -(allowedSide + RECOIL_DEADZONE) then
+        ry = -allowedSide
+        clamped = true
+    end
+
+    if clamped then
+        axiomWritingCamera = true
+        camera.CFrame = CFrame.new(cur.Position) * last.Rotation * CFrame.Angles(rx, ry, rz)
+        axiomWritingCamera = false
+        lastStableCFrame = camera.CFrame
+    end
 end)
 
 connect(Players.PlayerRemoving, function(player)
@@ -767,9 +1236,34 @@ end)
 
 --// Unload
 local function Destroy()
+    Active = false
+    silentTargetPos = nil
+
     pcall(function()
         RunService:UnbindFromRenderStep("AxiomCamera")
+        RunService:UnbindFromRenderStep("AxiomRecoil")
+        RunService:UnbindFromRenderStep("AxiomMouse")
     end)
+    lastStableCFrame = nil
+    axiomWritingCamera = false
+
+    if hooksInstalled then
+        pcall(function()
+            if originalNamecall then
+                hookmetamethod(game, "__namecall", originalNamecall)
+            end
+            if originalIndex then
+                hookmetamethod(game, "__index", originalIndex)
+            end
+            if originalNewindex then
+                hookmetamethod(game, "__newindex", originalNewindex)
+            end
+        end)
+        hooksInstalled = false
+    end
+
+    setMenuVisible(false)
+    setCameraScriptable(false)
 
     for i = #Connections, 1, -1 do
         pcall(function()
